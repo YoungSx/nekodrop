@@ -46,9 +46,9 @@ static size_t compress_name(const uint8_t *name, size_t length, uint8_t *out) {
 }
 static uint8_t service_hash(const uint8_t *name, size_t length) {
 	uint8_t crc=0;
-	/* Apple hashes the expanded name plus the zero high byte of the RR type. */
-	for (size_t at=0; at<=length; ++at) {
-		crc^=at<length ? name[at] : 0;
+	/* Our DNS name already includes the single zero that Apple hashes. */
+	for (size_t at=0; at<length; ++at) {
+		crc^=name[at];
 		for (unsigned bit=0; bit<8; ++bit) crc=(uint8_t)(crc & 0x80 ? (crc << 1)^7 : crc << 1);
 	}
 	return crc;

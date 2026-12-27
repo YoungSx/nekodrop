@@ -56,8 +56,19 @@ int main(void) {
 	uint8_t packet[512], frame[4096], saved[4096], ip[2048];
 	struct service_advert cache={0}; size_t n=mdns(packet,4500);
 	expect(service_advert_observe(&cache,packet,n,1000000),"accept complete compressed mDNS response");
+	/* Native iPhone/iPad captures advertise this shared PTR at hash 158.
+	 * Including a second terminating zero would incorrectly put it at 211. */
+	expect(cache.records[0].type==12 && cache.records[0].hash==158,
+	       "service map agrees with the native AirDrop PTR hash");
 	size_t base=action(frame,3), grown=service_advert_append(&cache,frame,base,sizeof(frame),2000000);
 	expect(grown>base && responses(frame,grown)==3,"MIF carries all three AirDrop service records");
+	/* The bit for hash 158 is byte 19, bit 6 of the 256-bit service map. */
+	uint32_t map=(uint32_t)frame[56] | (uint32_t)frame[57]<<8 |
+		     (uint32_t)frame[58]<<16 | (uint32_t)frame[59]<<24;
+	size_t value=60;
+	for(unsigned bit=0;bit<19;bit++) value+=(map>>bit)&1u;
+	expect((map&(1u<<19)) && value<grown && (frame[value]&0x40),
+	       "compressed service map contains the native AirDrop PTR bit");
 	int ip_length=service_bridge_packet(frame,(int)grown,ip);
 	expect(ip_length>60 && read16(ip+54)==4,"native service records round-trip to PTR/SRV/AAAA/TXT");
 	expect(ip_length>0 && has_bytes(ip,(size_t)ip_length,txt,sizeof(txt)),"TXT flags survive the native encoding");
