@@ -35,8 +35,11 @@ struct Sim {
     native_provider: Option<String>,
     on_bus_probe: Option<Box<dyn FnOnce() + Send>>,
     saved_config: Option<ServiceConfig>,
+    persist_error: bool,
+    on_find: Option<Box<dyn FnOnce() + Send>>,
     instance_id: Option<String>,
     native_inf: Option<String>,
+    manual_instances: HashMap<String, String>,
     no_auto_saved: bool,
     wired: bool,
     ipv6_repair: Option<crate::awdl_ipv6::Ipv6>,
@@ -121,13 +124,21 @@ impl HardwareBackend for MockHardwareBackend {
         self.record("load");
         KnownNetworks::memory()
     }
-    fn persist(&self, cfg: &ServiceConfig) {
+    fn persist(&self, cfg: &ServiceConfig) -> Result<()> {
         self.record("save");
+        if self.state().persist_error {
+            return Err("simulated disk full".into());
+        }
         self.state().saved_off_bus = cfg.card_off_bus;
         self.state().saved_config = Some(cfg.clone());
+        Ok(())
     }
     fn find(&self, _: Option<&str>) -> Option<CardInfo> {
         self.record("find");
+        let on_find = self.state().on_find.take();
+        if let Some(on_find) = on_find {
+            on_find();
+        }
         let (proxy, failed, instance_id, native_inf, provider) = {
             let m = self.state();
             (
@@ -162,8 +173,12 @@ impl HardwareBackend for MockHardwareBackend {
             recognized: true,
         }]
     }
-    fn manual(&self, _: &str, _: &str) {
-        self.record("manual")
+    fn manual(&self, hardware: &str, _: &str) {
+        self.record("manual");
+        let mut m = self.state();
+        if let Some(instance) = m.manual_instances.get(hardware).cloned() {
+            m.instance_id = Some(instance);
+        }
     }
     fn native_private(&self, _: Uuid, _: &WlanNetwork) -> bool {
         self.state().native_private
@@ -1814,6 +1829,87 @@ fn failed_vendor_code10_lock_accepts_an_updated_verified_native_driver() {
     }
 }
 
+#[test]
+fn recovery_review_records_code10_even_when_operation_was_superseded() {
+    let (s, h, _) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    h.state().code10 = 10;
+    let card = h.find(None).unwrap();
+    let epoch = s.lock().rt.epoch;
+    s.lock().rt.epoch += 1;
+    s.handback_failure(&card, epoch, "driver failed".into());
+    assert_eq!(s.lock().config.power_cycle_required.get("PCI\\MOCK"), Some(&"vendor.inf".into()));
+    assert_eq!(h.state().saved_config.as_ref().unwrap().power_cycle_required.len(), 1);
+}
+
+#[test]
+fn recovery_review_superseded_probe_never_rebinds_a_locked_card() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() }, ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    h.state().code10 = 10;
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(12));
+    let inner = s.inner.clone();
+    h.state().on_find = Some(Box::new(move || {
+        inner.lock().unwrap().rt.epoch += 1;
+    }));
+    h.state().ops.clear();
+    s.tick(t + sec(13));
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart")), "a superseded probe allowed mutation: {:?}", m.ops);
+}
+
+#[test]
+fn recovery_review_persistence_failure_is_visible_and_keeps_runtime_lock() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() }, ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    {
+        let mut m = h.state();
+        m.code10 = 10;
+        m.persist_error = true;
+    }
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    assert!(s.snapshot()["detail"].as_str().unwrap().contains("could not be saved"));
+    assert_eq!(s.lock().config.power_cycle_required.len(), 1);
+    h.state().ops.clear();
+    s.dispatch(1, &json!({"do":"wake","retry":true}), t + sec(12));
+    s.tick(t + sec(13));
+    s.tick(t + sec(14));
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart")));
+}
+
+#[test]
+fn recovery_review_manual_selection_can_use_a_healthy_other_adapter() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() }, ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    h.state().code10 = 10;
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    let mut saved = h.state().saved_config.clone().unwrap();
+    let second = "PCI\\VEN_14C3&DEV_7961\\SECOND";
+    saved.manual_card = second.into();
+    {
+        let mut m = h.state();
+        m.manual_instances.insert(second.into(), second.into());
+        m.code10 = 0;
+        m.ops.clear();
+    }
+    let reopened = Supervisor::with_backend(saved, &RadioPluginHost::default(), h.clone());
+    reopened.boot();
+    reopened.tick(t + sec(20));
+    assert!(h.state().radio);
+    assert_eq!(reopened.lock().active_instance_id, second);
+    assert!(reopened.lock().config.power_cycle_required.contains_key("PCI\\MOCK"));
+}
+
 /// MT7922/RZ616 can hit Code 10 on hand-back even when the radio stopped cleanly (#598):
 /// hand_back must still restart the device so Windows Wi-Fi recovers.
 #[cfg_attr(test, test)]
@@ -2406,7 +2502,7 @@ impl HardwareBackend for MultiQcaHardwareBackend {
     fn known(&self) -> KnownNetworks {
         KnownNetworks::memory()
     }
-    fn persist(&self, _: &ServiceConfig) {}
+    fn persist(&self, _: &ServiceConfig) -> Result<()> { Ok(()) }
     fn find(&self, id: Option<&str>) -> Option<CardInfo> {
         let s = self.state();
         match id {

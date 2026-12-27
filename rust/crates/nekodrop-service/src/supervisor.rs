@@ -97,7 +97,7 @@ pub trait HardwareBackend: Send + Sync {
     /// Probe a card currently bound to our proxy; errors do not prove an off-bus fault.
     fn still_off_bus(&self, c: &CardInfo) -> Result<bool>;
     fn known(&self) -> KnownNetworks;
-    fn persist(&self, c: &ServiceConfig);
+    fn persist(&self, c: &ServiceConfig) -> Result<()>;
     fn find(&self, instance: Option<&str>) -> Option<CardInfo>;
     fn candidates(&self) -> Vec<CardCandidate>;
     fn manual(&self, hw: &str, model: &str);
@@ -930,7 +930,9 @@ impl Supervisor {
         self.emit_change(&self.snapshot())
     }
     fn save(&self, s: &SupervisorInner) {
-        self.hw.persist(&s.config)
+        if let Err(error) = self.hw.persist(&s.config) {
+            self.log(&format!("could not save service settings: {error}"));
+        }
     }
     fn log_notes(&self) {
         let notes = std::mem::take(&mut self.lock().rt.notes);

@@ -3,23 +3,31 @@ use super::*;
 impl Supervisor {
     // A successful INF update is not proof the device started. Stop passive
     // wake from reclaiming a failed adapter; an explicit retry remains possible.
-    fn handback_failure(&self, c: &CardInfo, epoch: u64, cause: String) -> String {
-        let code10 = self.hw.find(Some(&c.instance_id)).is_some_and(|d| {
+    pub(super) fn handback_failure(&self, c: &CardInfo, epoch: u64, cause: String) -> String {
+        let failed = self.hw.find(Some(&c.instance_id)).filter(|d| {
             d.instance_id.eq_ignore_ascii_case(&c.instance_id)
                 && !card::bound_to_proxy(&d)
                 && d.problem == 10
         });
+        let code10 = failed.is_some();
         let mut s = self.lock();
+        // This is a physical adapter failure, independent of which request is current.
+        let save_error = if let Some(failed) = failed {
+            s.config.power_cycle_required.insert(failed.instance_id.to_ascii_uppercase(), failed.inf_path);
+            self.hw.persist(&s.config).err()
+        } else {
+            None
+        };
         if s.rt.epoch == epoch {
             s.rt.hold = true;
             s.rt.resume = false;
             s.rt.retry_at = None;
             s.rt.dma_until = None;
-            if code10 {
-                let inf = s.config.vendor_inf.clone();
-                s.config.power_cycle_required.insert(c.instance_id.to_ascii_uppercase(), inf);
-                self.save(&s);
-            }
+        }
+        drop(s);
+        if let Some(error) = save_error {
+            self.log(&format!("power-cycle requirement could not be saved: {error}"));
+            return format!("Windows Wi-Fi driver still reports Code 10. Fully power off the PC before retrying; its recovery requirement could not be saved: {error}");
         }
         if code10 {
             "Windows Wi-Fi driver still reports Code 10 after restart. Automatic takeover paused. Save your work and fully power off the PC before retrying.".into()
@@ -32,7 +40,14 @@ impl Supervisor {
     // Only observing a verified native driver running clears the persisted lock.
     pub(super) fn check_power_cycle_required(&self, c: &CardInfo, epoch: u64) -> Result<()> {
         let key = c.instance_id.to_ascii_uppercase();
-        let Some(inf) = self.lock().config.power_cycle_required.get(&key).cloned() else {
+        let inf = {
+            let s = self.lock();
+            if s.rt.epoch != epoch {
+                return Err("Wi-Fi operation was superseded".into());
+            }
+            s.config.power_cycle_required.get(&key).cloned()
+        };
+        let Some(inf) = inf else {
             return Ok(());
         };
         let current = self.hw.find(Some(&c.instance_id));
@@ -45,7 +60,7 @@ impl Supervisor {
         });
         let mut s = self.lock();
         if s.rt.epoch != epoch {
-            return Ok(());
+            return Err("Wi-Fi operation was superseded".into());
         }
         if let Some(current) = recovered {
             s.config.power_cycle_required.remove(&key);
