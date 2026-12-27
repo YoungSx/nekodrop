@@ -3127,3 +3127,32 @@ patch_once(
     'target_link_options(service_advert_test PRIVATE -static)\n',
     'CMakeLists.txt optional native service mirror and wire round-trip checks',
 )
+
+# 22. Independent timing comparison: idle Apple peers may stop listening after
+#     the first 4.5 ms of an AW (radiocommon/include/awdl_tx_window.h). Keep the
+#     baseline +8 TU MIF phase; the diagnostic build sends at the AW boundary.
+patch_once(
+    owl_core_c,
+    'NEKODROP_AWDL_MIF_AT_AW_START',
+    '\tuint64_t mif_offset = awdl_state->sync.aw_period / 2;\n'
+    '\tif (mif_offset == 0)\n'
+    '\t\tmif_offset = eaw_len / 2;\n',
+    '#if NEKODROP_AWDL_MIF_AT_AW_START\n'
+    '\tuint64_t mif_offset = 0;\n'
+    '#else\n'
+    '\tuint64_t mif_offset = awdl_state->sync.aw_period / 2;\n'
+    '\tif (mif_offset == 0)\n'
+    '\t\tmif_offset = eaw_len / 2;\n'
+    '#endif\n',
+    'owl core.c optional MIF at AW start comparison',
+)
+patch_once(
+    awdl_cmake,
+    'option(NEKODROP_AWDL_MIF_AT_AW_START',
+    'target_link_libraries(awdld PRIVATE awdl host_if bcrypt)\n',
+    'target_link_libraries(awdld PRIVATE awdl host_if bcrypt)\n'
+    'option(NEKODROP_AWDL_MIF_AT_AW_START "Diagnostic: send MIF at the AW boundary" OFF)\n'
+    'target_compile_definitions(awdld PRIVATE\n'
+    '    NEKODROP_AWDL_MIF_AT_AW_START=$<BOOL:${NEKODROP_AWDL_MIF_AT_AW_START}>)\n',
+    'CMakeLists.txt optional MIF timing comparison',
+)

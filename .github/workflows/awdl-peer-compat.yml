@@ -1,4 +1,4 @@
-name: AWDL peer announcement comparison
+name: AWDL MIF wake window comparison
 on:
   push:
     branches: [diagnose/mt7921-airdrop-tx]
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mirror-services: ['OFF', 'ON']
+        mif-at-start: ['OFF', 'ON']
     steps:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
@@ -39,7 +39,7 @@ jobs:
       - name: Build profile and verify the wire contract
         shell: pwsh
         env:
-          MIRROR_SERVICES: ${{ matrix.mirror-services }}
+          MIF_AT_START: ${{ matrix.mif-at-start }}
         run: |
           $ErrorActionPreference = 'Stop'
           python -I scripts/patch-awdl.py third_party/winawdl
@@ -48,8 +48,8 @@ jobs:
           $tools = Initialize-Toolchain
           $mingw = '${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin'
           $env:PATH = "$mingw;$env:PATH"
-          $build = "build/awdl-services-$env:MIRROR_SERVICES"
-          & $tools.CMake -S third_party/winawdl/awdl -B $build -G 'MinGW Makefiles' "-DCMAKE_C_COMPILER=$mingw/gcc.exe" "-DCMAKE_MAKE_PROGRAM=$mingw/mingw32-make.exe" -DCMAKE_BUILD_TYPE=Release -DNEKODROP_AWDL_DISABLE_UMI=OFF "-DNEKODROP_AWDL_MIRROR_SERVICES=$env:MIRROR_SERVICES"
+          $build = "build/awdl-mif-$env:MIF_AT_START"
+          & $tools.CMake -S third_party/winawdl/awdl -B $build -G 'MinGW Makefiles' "-DCMAKE_C_COMPILER=$mingw/gcc.exe" "-DCMAKE_MAKE_PROGRAM=$mingw/mingw32-make.exe" -DCMAKE_BUILD_TYPE=Release -DNEKODROP_AWDL_DISABLE_UMI=OFF -DNEKODROP_AWDL_MIRROR_SERVICES=OFF "-DNEKODROP_AWDL_MIF_AT_AW_START=$env:MIF_AT_START"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $tools.CMake --build $build --parallel 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -57,12 +57,12 @@ jobs:
             & "$build/$test.exe"
             if ($LASTEXITCODE) { throw "$test failed" }
           }
-          $provenance = @{ commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; mirrorServices=$env:MIRROR_SERVICES; disableUmi='OFF'; sha256=(Get-FileHash "$build/awdld.exe" -Algorithm SHA256).Hash }
+          $provenance = @{ commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; mifAtStart=$env:MIF_AT_START; mirrorServices='OFF'; disableUmi='OFF'; sha256=(Get-FileHash "$build/awdld.exe" -Algorithm SHA256).Hash }
           $provenance | ConvertTo-Json | Set-Content "$build/provenance.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: awdl-services-${{ matrix.mirror-services }}
+          name: awdl-mif-${{ matrix.mif-at-start }}
           if-no-files-found: error
           path: |
-            build/awdl-services-${{ matrix.mirror-services }}/awdld.exe
-            build/awdl-services-${{ matrix.mirror-services }}/provenance.json
+            build/awdl-mif-${{ matrix.mif-at-start }}/awdld.exe
+            build/awdl-mif-${{ matrix.mif-at-start }}/provenance.json
