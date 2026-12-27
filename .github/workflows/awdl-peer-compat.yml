@@ -19,6 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
+        id: msys2
         with:
           msystem: UCRT64
           update: false
@@ -45,7 +46,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           . ./scripts/toolchain.ps1
           $tools = Initialize-Toolchain
-          $mingw = 'C:/msys64/ucrt64/bin'
+          $mingw = '${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin'
           $env:PATH = "$mingw;$env:PATH"
           $build = "build/awdl-umi-$env:DISABLE_UMI"
           & $tools.CMake -S third_party/winawdl/awdl -B $build -G 'MinGW Makefiles' "-DCMAKE_C_COMPILER=$mingw/gcc.exe" "-DCMAKE_MAKE_PROGRAM=$mingw/mingw32-make.exe" -DCMAKE_BUILD_TYPE=Release "-DNEKODROP_AWDL_DISABLE_UMI=$env:DISABLE_UMI"
