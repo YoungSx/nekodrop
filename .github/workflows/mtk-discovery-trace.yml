@@ -23,6 +23,21 @@ jobs:
           & "$([IO.Path]::GetDirectoryName($tools.CMake))/ctest.exe" --test-dir build/mtk-trace --output-on-failure
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @("commit=$env:GITHUB_SHA", "run=$env:GITHUB_RUN_ID", (Get-FileHash ./build/mtk-trace/nekodrop-radio-mtk.exe -Algorithm SHA256 | ConvertTo-Json)) | Set-Content ./build/mtk-trace/provenance.txt
+      - name: Describe original radio layout without running hardware code
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git fetch --no-tags --depth 1 https://github.com/zheznanohana/nekodrop.git b1c611722dba1aaa70b2344c76599b8843b9ca4d
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $header = (git show FETCH_HEAD:mtkradio/src/mtk_dev.h) -join "`n"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $header.Replace('private:', 'public:') | Set-Content ./build/mtk-trace/mtk_base_layout.h
+          . ./scripts/toolchain.ps1
+          $tools = Initialize-Toolchain
+          & $tools.Cl /nologo /std:c++20 /O2 /MT /EHsc /Ibuild/mtk-trace /Imtkradio/src /Iradiocommon/include /Idriver/regproxy mtkradio/tests/mtk_rx_layout.cpp /Fo:build/mtk-trace/mtk_rx_layout.obj /Fe:build/mtk-trace/mtk_rx_layout.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./build/mtk-trace/mtk_rx_layout.exe | Set-Content ./build/mtk-trace/original-rx-layout.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: mt7921-discovery-diagnostics
@@ -30,3 +45,4 @@ jobs:
           path: |
             build/mtk-trace/nekodrop-radio-mtk.exe
             build/mtk-trace/provenance.txt
+            build/mtk-trace/original-rx-layout.json
