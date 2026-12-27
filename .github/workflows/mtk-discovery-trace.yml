@@ -1,0 +1,32 @@
+name: MT7921 discovery diagnostics
+on:
+  push:
+    branches: [diagnose/mt7921-airdrop-tx]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build radio and run offline checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./scripts/toolchain.ps1
+          $tools = Initialize-Toolchain
+          & $tools.CMake -S mtkradio -B build/mtk-trace -G Ninja "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" "-DCMAKE_CXX_COMPILER=$($tools.Cl)" -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $tools.CMake --build build/mtk-trace --target nekodrop-radio-mtk mtk_patch_test mtk_awdl_test mtk_tcp_trace_test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$([IO.Path]::GetDirectoryName($tools.CMake))/ctest.exe" --test-dir build/mtk-trace --output-on-failure
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @("commit=$env:GITHUB_SHA", "run=$env:GITHUB_RUN_ID", (Get-FileHash ./build/mtk-trace/nekodrop-radio-mtk.exe -Algorithm SHA256 | ConvertTo-Json)) | Set-Content ./build/mtk-trace/provenance.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mt7921-discovery-diagnostics
+          if-no-files-found: error
+          path: |
+            build/mtk-trace/nekodrop-radio-mtk.exe
+            build/mtk-trace/provenance.txt

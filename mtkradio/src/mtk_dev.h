@@ -18,6 +18,7 @@
 #include "mtk_caps.h"
 #include "mtk_dma.h"
 #include "mtk_regs.h"
+#include "mtk_tcp_trace.h"
 #include "proxy.h"
 
 namespace mtk {
@@ -313,6 +314,8 @@ private:
   uint32_t _l1_base = 0xffffffffu;
   uint8_t _mcu_seq = 0;
   uint16_t _tx_token = 0;
+  tcp_trace::PendingTable _tcp_trace;
+  uint64_t _tcp_trace_next_expiry_ms = 0;
 
   uint8_t _channel = 149;
   unsigned _width_mhz = 80;

@@ -1418,6 +1418,7 @@ bool MtkDevice::hard_reset(std::string &error) {
 }
 
 bool MtkDevice::open(const Options &options, std::string &error) {
+  _tcp_trace.reset();
   _verbose = options.verbose;
   _firmware_dir = options.firmware_dir;
   if (options.country.size() == 2 && options.country != "ZZ" && options.country != "00") {
@@ -1444,6 +1445,7 @@ bool MtkDevice::set_address(const uint8_t address[6]) {
   const bool mac_changed = (std::memcmp(_mac.data(), address, 6) != 0);
   const bool had_mac = (_mac[0] | _mac[1] | _mac[2] | _mac[3] | _mac[4] | _mac[5]) != 0;
   if (mac_changed) {
+    _tcp_trace.reset();
     _peers.fill(PeerEntry{});
     _pending_addba.fill(PendingAddba{});
     _pending_tx_addba.fill(PendingAddba{});
@@ -2054,6 +2056,7 @@ bool MtkDevice::recover_from_rx_stall(std::string &error) {
   _pending_addba.fill(PendingAddba{});
   _pending_tx_addba.fill(PendingAddba{});
   _tx_ba_tokens.fill(TxTokenSlot{});
+  _tcp_trace.reset();
   _tx_ba_in_flight = 0;
   _tx_ba_next_slot = 0;
   _split_amsdu = SplitAmsdu{};
@@ -3086,6 +3089,9 @@ int MtkDevice::queue_tx_frame(const uint8_t *frame, size_t len, const uint32_t t
   if (_tx_token < kTxNonBaTokenBase || _tx_token >= 8191u) _tx_token = kTxNonBaTokenBase;
   else _tx_token++;
   const uint16_t token = _tx_token;
+  if (auto lost = _tcp_trace.submit(token, now_ms(), {}, false)) {
+    log("tcp-trace: completion correlation lost on token reuse " + tcp_trace::describe(lost->syn));
+  }
   txp->msdu_id[0] = static_cast<uint16_t>(token | MT_MSDU_ID_VALID);
   txp->ptr[0].buf0 = _tx_data.bufs[idx].pa;
   txp->ptr[0].len0 = static_cast<uint16_t>((len & MT_TXD_LEN_MASK) | MT_TXD_LEN_LAST);
@@ -3355,6 +3361,15 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
   } else {
     _tx_pending_kick = true;
   }
+  const auto syn = tcp_trace::parse(frame, len);
+  if (auto lost = _tcp_trace.submit(token, now_ms(), syn, no_ack)) {
+    log("tcp-trace: completion correlation evicted " + tcp_trace::describe(lost->syn));
+  }
+  if (syn) {
+    log("tcp-trace: DMA queued token=" + std::to_string(token) +
+        " channel=" + std::to_string(_channel) + " no-ack=" + std::to_string(no_ack) +
+        " firmware-rate=" + std::to_string(use_fw_ra) + " " + tcp_trace::describe(*syn));
+  }
   return true;
 }
 
@@ -3521,6 +3536,13 @@ void MtkDevice::handle_tx_free(const uint8_t *data, size_t len) { /* mt7921_mac_
     const unsigned msdu = static_cast<unsigned>(field_get(MT_TX_FREE_MSDU_ID, v));
     const unsigned stat = static_cast<unsigned>(field_get(MT_TX_FREE_STATUS, v));
     const unsigned tries = static_cast<unsigned>(field_get(MT_TX_FREE_COUNT, v));
+    if (auto syn = _tcp_trace.complete(msdu)) {
+      log("tcp-trace: firmware completion token=" + std::to_string(msdu) +
+          " status=" + std::to_string(stat) + " tries=" + std::to_string(tries) +
+          " raw-word=" + hex32(v) +
+          " elapsed-ms=" + std::to_string(now_ms() - syn->submitted_ms) +
+          " no-ack=" + std::to_string(syn->no_ack) + " " + tcp_trace::describe(syn->syn));
+    }
     if (msdu >= kTxBaTokenBase && msdu < kTxBaTokenBase + kTxBaTokenSlots) {
       const size_t slot = static_cast<size_t>(msdu - kTxBaTokenBase);
       if (_tx_ba_tokens[slot].in_flight) {
@@ -3576,6 +3598,12 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
 
   size_t count = 0;
   auto deliver = [&](const RxFrame &f) {
+    if (f.len >= 16 && std::memcmp(f.data + 4, _mac.data(), 6) == 0) {
+      if (auto syn = tcp_trace::parse(f.data, f.len)) {
+        log("tcp-trace: RX to our MAC channel=" + std::to_string(f.channel) + " " +
+            tcp_trace::describe(*syn));
+      }
+    }
     snoop_rx_ba(f.data, f.len);
     if (on_rx) on_rx(f);
     count++;
@@ -3620,6 +3648,14 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
    * mcu_wait_response() never re-entrantly mutates RX ring state underneath drain_rx(). */
   flush_pending_ba_ops();
   const uint64_t now = now_ms();
+  if (now >= _tcp_trace_next_expiry_ms) {
+    _tcp_trace_next_expiry_ms = now + 1000;
+    _tcp_trace.expire(now, [&](const tcp_trace::Pending &syn) {
+      log("tcp-trace: no correlated completion within 10s token=" + std::to_string(syn.token) +
+          " tx-ring=" + std::to_string(_tx_data.head) + "/" + std::to_string(_tx_data.tail) +
+          " " + tcp_trace::describe(syn.syn));
+    });
+  }
   reap_tx_tokens(now);
   if (_split_amsdu.active && now >= _split_amsdu.ts_ms && (now - _split_amsdu.ts_ms) > 100u) {
     _split_amsdu.active = false;
@@ -3629,6 +3665,7 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
 }
 
 bool MtkDevice::close() {
+  _tcp_trace.reset();
   bool clean = true;
   if ((_dma_running || _rings_ready) && _proxy.is_open()) {
     // After sleep the chip can lose the L1 mapping even though this process

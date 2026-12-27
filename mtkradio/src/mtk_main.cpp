@@ -1702,6 +1702,21 @@ int main(int argc, char **argv) {
     }
 
     if (Clock::now() - last_report > std::chrono::seconds(10)) {
+      // Observe the existing gate without calling is_gate_open(), which changes
+      // its timeout state. A host-queued SYN is different from a DMA submission.
+      size_t traced = 0;
+      for (const auto &q : unicast_q) {
+        const auto syn = mtk::tcp_trace::parse(q.frame.data(), q.frame.size());
+        if (!syn) continue;
+        const auto *entry = peers.find(q.frame.data() + 4);
+        const uint64_t at = now_us();
+        const bool known = entry && entry->sched.known() && entry->sched.fresh(at);
+        const unsigned gate = known ? static_cast<unsigned>(entry->sched.sendGate(at, false, 0)) : 0u;
+        log_line("tcp-trace: host queue channel=" + std::to_string(dev.channel()) +
+                 " gate-known=" + std::to_string(known) + " gate=" + std::to_string(gate) +
+                 " queued=" + std::to_string(unicast_q.size()) + " " + mtk::tcp_trace::describe(*syn));
+        if (++traced == 4) break;
+      }
       char reasm_s[48] = "";
       if (dev.reasm_ring_drops() || dev.reasm_split_overwrites()) {
         std::snprintf(reasm_s, sizeof(reasm_s), " reasm=%llu/%llu",
