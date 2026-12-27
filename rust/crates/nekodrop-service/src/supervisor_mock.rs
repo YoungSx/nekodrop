@@ -34,6 +34,9 @@ struct Sim {
     probe_failure: bool,
     native_provider: Option<String>,
     on_bus_probe: Option<Box<dyn FnOnce() + Send>>,
+    saved_config: Option<ServiceConfig>,
+    instance_id: Option<String>,
+    native_inf: Option<String>,
     no_auto_saved: bool,
     wired: bool,
     ipv6_repair: Option<crate::awdl_ipv6::Ipv6>,
@@ -121,15 +124,22 @@ impl HardwareBackend for MockHardwareBackend {
     fn persist(&self, cfg: &ServiceConfig) {
         self.record("save");
         self.state().saved_off_bus = cfg.card_off_bus;
+        self.state().saved_config = Some(cfg.clone());
     }
     fn find(&self, _: Option<&str>) -> Option<CardInfo> {
         self.record("find");
-        let (proxy, failed, provider) = {
+        let (proxy, failed, instance_id, native_inf, provider) = {
             let m = self.state();
-            (m.proxy, !m.proxy && m.code10 > 0, m.native_provider.clone())
+            (
+                m.proxy,
+                !m.proxy && m.code10 > 0,
+                m.instance_id.clone().unwrap_or_else(|| "PCI\\mock".into()),
+                m.native_inf.clone().unwrap_or_else(|| "vendor.inf".into()),
+                m.native_provider.clone().unwrap_or_else(|| "vendor".into()),
+            )
         };
         Some(CardInfo {
-            instance_id: "PCI\\mock".into(),
+            instance_id,
             hardware_id: self.profile.hardware_id(),
             profile: self.profile.clone(),
             service: if proxy {
@@ -137,8 +147,8 @@ impl HardwareBackend for MockHardwareBackend {
             } else {
                 "vendor".into()
             },
-            inf_path: if proxy { "proxy.inf" } else { "vendor.inf" }.into(),
-            provider: provider.unwrap_or_else(|| "vendor".into()),
+            inf_path: if proxy { "proxy.inf".into() } else { native_inf },
+            provider,
             network_interface_id: Some(Uuid::nil()),
             problem: if failed { 10 } else { 0 },
             started: !failed,
@@ -1634,6 +1644,173 @@ fn failed_vendor_start_never_claims_handback_or_reclaims_on_passive_wake() {
         let m = h.state();
         assert_eq!(m.ops.iter().filter(|op| *op == "restart").count(), if dirty { 1 } else { 2 });
         assert!(!m.ops.iter().any(|op| op == "restore-wlan" || op == "proxy"));
+    }
+}
+
+/// Reopening after a warm reboot must not rebind a card that still needs a power cycle.
+#[test]
+fn failed_vendor_code10_stays_blocked_after_service_restart() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    h.state().code10 = 10;
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    assert!(s.snapshot()["detail"].as_str().unwrap().contains("Code 10"));
+
+    let saved = h.state().saved_config.clone().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.json");
+    saved.save(&path).unwrap();
+    let reopened = Supervisor::with_backend(
+        ServiceConfig::load(&path), &RadioPluginHost::default(), h.clone(),
+    );
+    h.state().ops.clear();
+    reopened.boot();
+    reopened.tick(t + sec(20));
+    reopened.tick(t + sec(21));
+    assert_eq!(reopened.snapshot()["radio"], "error");
+    let m = h.state();
+    assert!(
+        !m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart" | "radio")),
+        "a failed card was mutated after reopening: {:?}", m.ops,
+    );
+}
+
+#[test]
+fn failed_vendor_code10_cannot_be_bypassed_by_reopen_or_retry() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    h.state().code10 = 10;
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    h.state().ops.clear();
+    s.dispatch(1, &json!({"do":"client-quit"}), t + sec(12));
+    s.tick(t + sec(13));
+    s.dispatch(1, &json!({"do":"client-open"}), t + sec(14));
+    s.dispatch(1, &json!({"do":"wake","retry":true}), t + sec(15));
+    s.tick(t + sec(16));
+    s.tick(t + sec(17));
+    assert_eq!(s.snapshot()["radio"], "error");
+    let m = h.state();
+    assert!(
+        !m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart" | "radio")),
+        "the power-cycle requirement was bypassed: {:?}", m.ops,
+    );
+}
+
+#[test]
+fn failed_vendor_code10_lock_clears_only_after_native_recovery() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    h.state().code10 = 10;
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    let saved = h.state().saved_config.clone().unwrap();
+    assert_eq!(saved.power_cycle_required.len(), 1);
+    // A full power cycle has brought the same native driver back.
+    h.state().code10 = 0;
+    let reopened = Supervisor::with_backend(saved, &RadioPluginHost::default(), h.clone());
+    reopened.boot();
+    reopened.tick(t + sec(20));
+    assert!(h.state().radio);
+    assert!(h.state().saved_config.as_ref().unwrap().power_cycle_required.is_empty());
+}
+
+#[test]
+fn failed_vendor_code10_lock_does_not_block_another_adapter() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    h.state().code10 = 10;
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    let saved = h.state().saved_config.clone().unwrap();
+    {
+        let mut m = h.state();
+        m.instance_id = Some("PCI\\another".into());
+        m.code10 = 0;
+    }
+    let reopened = Supervisor::with_backend(saved, &RadioPluginHost::default(), h.clone());
+    reopened.boot();
+    reopened.tick(t + sec(20));
+    assert!(h.state().radio);
+    assert!(h.state().saved_config.as_ref().unwrap().power_cycle_required.contains_key("PCI\\MOCK"));
+    // A second failed adapter must not replace the first adapter's protection.
+    h.state().code10 = 10;
+    reopened.dispatch(1, &json!({"do":"stop"}), t + sec(21));
+    reopened.tick(t + sec(22));
+    let saved = h.state().saved_config.clone().unwrap();
+    assert_eq!(saved.power_cycle_required.len(), 2);
+    assert!(saved.power_cycle_required.contains_key("PCI\\MOCK"));
+    assert!(saved.power_cycle_required.contains_key("PCI\\ANOTHER"));
+}
+
+#[test]
+fn failed_vendor_code10_lock_is_not_cleared_by_a_running_proxy() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    boot(&s, &h, t);
+    h.state().code10 = 10;
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+    s.tick(t + sec(11));
+    let saved = h.state().saved_config.clone().unwrap();
+    // A proxy reporting Code 0 is not evidence that the original driver recovered.
+    h.state().proxy = true;
+    h.state().ops.clear();
+    let reopened = Supervisor::with_backend(saved, &RadioPluginHost::default(), h.clone());
+    reopened.boot();
+    reopened.tick(t + sec(20));
+    reopened.tick(t + sec(21));
+    assert_eq!(reopened.snapshot()["radio"], "error");
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart" | "radio")));
+    assert_eq!(m.saved_config.as_ref().unwrap().power_cycle_required.len(), 1);
+}
+
+#[test]
+fn failed_vendor_code10_lock_accepts_an_updated_verified_native_driver() {
+    for verified in [false, true] {
+        let (s, h, t) = setup(
+            ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+            ChipKind::Mt792x,
+        );
+        boot(&s, &h, t);
+        h.state().code10 = 10;
+        s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+        s.tick(t + sec(11));
+        let saved = h.state().saved_config.clone().unwrap();
+        {
+            let mut m = h.state();
+            m.code10 = 0;
+            m.native_inf = Some("updated.inf".into());
+            m.native_provider = Some(if verified { "MediaTek, Inc." } else { "unknown" }.into());
+            m.ops.clear();
+        }
+        let reopened = Supervisor::with_backend(saved, &RadioPluginHost::default(), h.clone());
+        reopened.boot();
+        reopened.tick(t + sec(20));
+        reopened.tick(t + sec(21));
+        let m = h.state();
+        assert_eq!(m.radio, verified);
+        assert_eq!(m.saved_config.as_ref().unwrap().power_cycle_required.is_empty(), verified);
+        if verified {
+            assert_eq!(m.saved_config.as_ref().unwrap().vendor_inf, "updated.inf");
+        } else {
+            assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart")));
+        }
     }
 }
 

@@ -15,12 +15,50 @@ impl Supervisor {
             s.rt.resume = false;
             s.rt.retry_at = None;
             s.rt.dma_until = None;
+            if code10 {
+                let inf = s.config.vendor_inf.clone();
+                s.config.power_cycle_required.insert(c.instance_id.to_ascii_uppercase(), inf);
+                self.save(&s);
+            }
         }
         if code10 {
             "Windows Wi-Fi driver still reports Code 10 after restart. Automatic takeover paused. Save your work and fully power off the PC before retrying.".into()
         } else {
             cause
         }
+    }
+
+    // A warm reboot or reopening the client is not proof that a wedged card recovered.
+    // Only observing a verified native driver running clears the persisted lock.
+    pub(super) fn check_power_cycle_required(&self, c: &CardInfo, epoch: u64) -> Result<()> {
+        let key = c.instance_id.to_ascii_uppercase();
+        let Some(inf) = self.lock().config.power_cycle_required.get(&key).cloned() else {
+            return Ok(());
+        };
+        let current = self.hw.find(Some(&c.instance_id));
+        let recovered = current.filter(|d| {
+            card::vendor_driver_started(Some(d), &c.instance_id, &inf)
+                || d.instance_id.eq_ignore_ascii_case(&c.instance_id)
+                    && d.started && d.problem == 0 && !d.inf_path.is_empty()
+                    && !card::bound_to_our_proxy(d)
+                    && crate::card_catalog::is_vendor_provider_match(&d.profile, &d.provider)
+        });
+        let mut s = self.lock();
+        if s.rt.epoch != epoch {
+            return Ok(());
+        }
+        if let Some(current) = recovered {
+            s.config.power_cycle_required.remove(&key);
+            // A native driver update can change its published OEM INF number.
+            s.config.vendor_inf = current.inf_path;
+            self.save(&s);
+            return Ok(());
+        }
+        s.rt.hold = true;
+        s.rt.resume = false;
+        s.rt.retry_at = None;
+        s.rt.dma_until = None;
+        Err("Windows Wi-Fi driver still needs a full power cycle. Automatic takeover paused. Shut the PC down and unplug its power before retrying.".into())
     }
 
     fn check_unclean_restart(&self, c: &CardInfo, epoch: u64) -> Result<()> {
@@ -65,7 +103,7 @@ impl Supervisor {
     pub(super) fn hand_back(&self, epoch: u64, now: Instant) -> Result<()> {
         self.wait_restore();
         let wired = self.hw.wired();
-        let (card, traits, cfg, before, preferred, reconnect, claimed, generation) = {
+        let (card, traits, mut cfg, before, preferred, reconnect, claimed, generation) = {
             let mut s = self.lock();
             let generation = s.rt.generation;
             s.rt.generation += 1;
@@ -121,6 +159,10 @@ impl Supervisor {
         }
         let selected_card = card.is_some();
         if let Some(c) = card.or_else(|| self.hw.find(None)) {
+            self.check_power_cycle_required(&c, epoch)?;
+            if cfg.power_cycle_required.contains_key(&c.instance_id.to_ascii_uppercase()) {
+                cfg.vendor_inf = self.lock().config.vendor_inf.clone();
+            }
             let current = self.hw.find(Some(&c.instance_id));
             let ours = card::bound_to_proxy(&c)
                 || current.as_ref().is_some_and(card::bound_to_proxy)

@@ -90,6 +90,7 @@ impl Supervisor {
         if c.profile.chip == crate::card_catalog::ChipKind::Mt792x || !card::bound_to_our_proxy(&c) {
             self.check_card_off_bus(&c, epoch)?;
         }
+        self.check_power_cycle_required(&c, epoch)?;
         let concurrent = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {
