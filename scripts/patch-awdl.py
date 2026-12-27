@@ -3068,3 +3068,62 @@ patch_once(
     '    NEKODROP_AWDL_DISABLE_UMI=$<BOOL:${NEKODROP_AWDL_DISABLE_UMI}>)\n',
     'CMakeLists.txt optional UMI announcement comparison',
 )
+
+# 21. Optional native service mirror for a real-device PPP registration test.
+#     Cache only AirDrop PTR/SRV/TXT from our existing host mDNS responses.
+#     No synthetic service, hardcoded instance, port or identity is introduced.
+for helper in ('service_advert.h', 'service_advert.c', 'service_advert_test.c'):
+    destination = root / 'awdl' / ('tests' if helper.endswith('_test.c') else 'win') / helper
+    destination.write_bytes((_awdl_helpers / helper).read_bytes())
+patch_once(
+    io_win_c,
+    '#include "service_advert.h"',
+    '#include "service_bridge.h"\n',
+    '#include "service_bridge.h"\n'
+    '#if NEKODROP_AWDL_MIRROR_SERVICES\n'
+    '#include "service_advert.h"\n'
+    '#endif\n',
+    'io_win.c optional native service mirror include',
+)
+patch_once(
+    io_win_c,
+    'struct service_advert services;',
+    'struct pcap {\n\tstruct radio_client *radio;\n};\n',
+    'struct pcap {\n\tstruct radio_client *radio;\n'
+    '#if NEKODROP_AWDL_MIRROR_SERVICES\n'
+    '\tstruct service_advert services;\n'
+    '#endif\n};\n',
+    'io_win.c WLAN-owned service mirror',
+)
+patch_once(
+    io_win_c,
+    'service_advert_observe(',
+    '\tlen = frame_fixup_sent(frame, len, sizeof(frame));\n'
+    '\treturn radio_client_send(state->wlan_handle->radio, RADIO_LINK_TX, frame, (uint32_t) len);\n',
+    '\tlen = frame_fixup_sent(frame, len, sizeof(frame));\n'
+    '#if NEKODROP_AWDL_MIRROR_SERVICES\n'
+    '\tuint64_t now = now_us();\n'
+    '\tservice_advert_observe(&state->wlan_handle->services, frame, (size_t) len, now);\n'
+    '\tlen = (int) service_advert_append(&state->wlan_handle->services, frame, (size_t) len, sizeof(frame), now);\n'
+    '#endif\n'
+    '\treturn radio_client_send(state->wlan_handle->radio, RADIO_LINK_TX, frame, (uint32_t) len);\n',
+    'io_win.c mirror existing mDNS services before the radio handoff',
+)
+patch_once(
+    awdl_cmake,
+    'option(NEKODROP_AWDL_MIRROR_SERVICES',
+    'target_link_libraries(awdld PRIVATE awdl host_if bcrypt)\n',
+    'target_link_libraries(awdld PRIVATE awdl host_if bcrypt)\n'
+    'option(NEKODROP_AWDL_MIRROR_SERVICES "Diagnostic: mirror host AirDrop services in native frames" OFF)\n'
+    'target_compile_definitions(awdld PRIVATE\n'
+    '    NEKODROP_AWDL_MIRROR_SERVICES=$<BOOL:${NEKODROP_AWDL_MIRROR_SERVICES}>)\n'
+    'if(NEKODROP_AWDL_MIRROR_SERVICES)\n'
+    '    target_sources(awdld PRIVATE win/service_advert.c)\n'
+    'endif()\n'
+    'add_executable(service_advert_test tests/service_advert_test.c win/service_advert.c\n'
+    '    win/service_bridge.c win/frame_fixup.c)\n'
+    'target_include_directories(service_advert_test PRIVATE win)\n'
+    'target_compile_options(service_advert_test PRIVATE -Wall -Wextra -Werror)\n'
+    'target_link_options(service_advert_test PRIVATE -static)\n',
+    'CMakeLists.txt optional native service mirror and wire round-trip checks',
+)

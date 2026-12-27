@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        disable-umi: ['OFF', 'ON']
+        mirror-services: ['OFF', 'ON']
     steps:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
@@ -39,7 +39,7 @@ jobs:
       - name: Build profile and verify the wire contract
         shell: pwsh
         env:
-          DISABLE_UMI: ${{ matrix.disable-umi }}
+          MIRROR_SERVICES: ${{ matrix.mirror-services }}
         run: |
           $ErrorActionPreference = 'Stop'
           python -I scripts/patch-awdl.py third_party/winawdl
@@ -48,21 +48,21 @@ jobs:
           $tools = Initialize-Toolchain
           $mingw = '${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin'
           $env:PATH = "$mingw;$env:PATH"
-          $build = "build/awdl-umi-$env:DISABLE_UMI"
-          & $tools.CMake -S third_party/winawdl/awdl -B $build -G 'MinGW Makefiles' "-DCMAKE_C_COMPILER=$mingw/gcc.exe" "-DCMAKE_MAKE_PROGRAM=$mingw/mingw32-make.exe" -DCMAKE_BUILD_TYPE=Release "-DNEKODROP_AWDL_DISABLE_UMI=$env:DISABLE_UMI"
+          $build = "build/awdl-services-$env:MIRROR_SERVICES"
+          & $tools.CMake -S third_party/winawdl/awdl -B $build -G 'MinGW Makefiles' "-DCMAKE_C_COMPILER=$mingw/gcc.exe" "-DCMAKE_MAKE_PROGRAM=$mingw/mingw32-make.exe" -DCMAKE_BUILD_TYPE=Release -DNEKODROP_AWDL_DISABLE_UMI=OFF "-DNEKODROP_AWDL_MIRROR_SERVICES=$env:MIRROR_SERVICES"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $tools.CMake --build $build --parallel 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($test in 'bh_watchdog_test','slave_frame_test','peer_aging_test','frame_fixup_test','host_frame_test','tcp_merge_test','service_bridge_test','redact_test') {
+          foreach ($test in 'bh_watchdog_test','slave_frame_test','peer_aging_test','frame_fixup_test','host_frame_test','tcp_merge_test','service_bridge_test','redact_test','service_advert_test') {
             & "$build/$test.exe"
             if ($LASTEXITCODE) { throw "$test failed" }
           }
-          $provenance = @{ commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; disableUmi=$env:DISABLE_UMI; sha256=(Get-FileHash "$build/awdld.exe" -Algorithm SHA256).Hash }
+          $provenance = @{ commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; mirrorServices=$env:MIRROR_SERVICES; disableUmi='OFF'; sha256=(Get-FileHash "$build/awdld.exe" -Algorithm SHA256).Hash }
           $provenance | ConvertTo-Json | Set-Content "$build/provenance.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: awdl-umi-${{ matrix.disable-umi }}
+          name: awdl-services-${{ matrix.mirror-services }}
           if-no-files-found: error
           path: |
-            build/awdl-umi-${{ matrix.disable-umi }}/awdld.exe
-            build/awdl-umi-${{ matrix.disable-umi }}/provenance.json
+            build/awdl-services-${{ matrix.mirror-services }}/awdld.exe
+            build/awdl-services-${{ matrix.mirror-services }}/provenance.json
