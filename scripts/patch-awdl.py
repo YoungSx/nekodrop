@@ -3041,3 +3041,30 @@ patch_once(
     '[-R] [-L] [-n] [-r] "\n',
     'main.c usage -L',
 )
+
+# 20. A diagnostic-only A/B profile for peers held in Apple's PPP wait queue.
+#     The baseline keeps its current wire announcement. The experimental build
+#     clears only the UMI-supported bit; it does not claim that this resolves
+#     peer registration, and remains off until a real-device comparison.
+patch_once(
+    owl_tx_c,
+    'NEKODROP_AWDL_DISABLE_UMI',
+    '\ttlv->flags = htole16(0x8f24);\n',
+    '#if NEKODROP_AWDL_DISABLE_UMI\n'
+    '\t/* Diagnostic profile: do not advertise UMI support (Data Path bit 11). */\n'
+    '\ttlv->flags = htole16(0x8724);\n'
+    '#else\n'
+    '\ttlv->flags = htole16(0x8f24);\n'
+    '#endif\n',
+    'owl tx.c optional UMI announcement comparison',
+)
+patch_once(
+    awdl_cmake,
+    'option(NEKODROP_AWDL_DISABLE_UMI',
+    'target_link_libraries(awdl PUBLIC owl_build radiotap)\n',
+    'target_link_libraries(awdl PUBLIC owl_build radiotap)\n'
+    'option(NEKODROP_AWDL_DISABLE_UMI "Diagnostic: omit UMI support announcement" OFF)\n'
+    'target_compile_definitions(awdl PUBLIC\n'
+    '    NEKODROP_AWDL_DISABLE_UMI=$<BOOL:${NEKODROP_AWDL_DISABLE_UMI}>)\n',
+    'CMakeLists.txt optional UMI announcement comparison',
+)

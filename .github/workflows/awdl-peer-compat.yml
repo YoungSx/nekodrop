@@ -1,0 +1,67 @@
+name: AWDL peer announcement comparison
+on:
+  push:
+    branches: [diagnose/mt7921-airdrop-tx]
+    paths:
+      - scripts/patch-awdl.py
+      - scripts/awdl/**
+      - .github/workflows/awdl-peer-compat.yml
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        disable-umi: ['OFF', 'ON']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-make
+      - name: Fetch pinned AWDL sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/raph559/winawdl.git third_party/winawdl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C third_party/winawdl checkout --quiet 0db7031589dc2bca03c0893db341176376962047
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C third_party/winawdl submodule update --init upstream/owl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C third_party/winawdl/upstream/owl submodule update --init radiotap
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build profile and verify the wire contract
+        shell: pwsh
+        env:
+          DISABLE_UMI: ${{ matrix.disable-umi }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -I scripts/patch-awdl.py third_party/winawdl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          . ./scripts/toolchain.ps1
+          $tools = Initialize-Toolchain
+          $mingw = 'C:/msys64/ucrt64/bin'
+          $env:PATH = "$mingw;$env:PATH"
+          $build = "build/awdl-umi-$env:DISABLE_UMI"
+          & $tools.CMake -S third_party/winawdl/awdl -B $build -G 'MinGW Makefiles' "-DCMAKE_C_COMPILER=$mingw/gcc.exe" "-DCMAKE_MAKE_PROGRAM=$mingw/mingw32-make.exe" -DCMAKE_BUILD_TYPE=Release "-DNEKODROP_AWDL_DISABLE_UMI=$env:DISABLE_UMI"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $tools.CMake --build $build --parallel 2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($test in 'bh_watchdog_test','slave_frame_test','peer_aging_test','frame_fixup_test','host_frame_test','tcp_merge_test','service_bridge_test','redact_test') {
+            & "$build/$test.exe"
+            if ($LASTEXITCODE) { throw "$test failed" }
+          }
+          $provenance = @{ commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; disableUmi=$env:DISABLE_UMI; sha256=(Get-FileHash "$build/awdld.exe" -Algorithm SHA256).Hash }
+          $provenance | ConvertTo-Json | Set-Content "$build/provenance.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: awdl-umi-${{ matrix.disable-umi }}
+          if-no-files-found: error
+          path: |
+            build/awdl-umi-${{ matrix.disable-umi }}/awdld.exe
+            build/awdl-umi-${{ matrix.disable-umi }}/provenance.json

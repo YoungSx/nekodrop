@@ -23,6 +23,24 @@ static uint16_t rd16(const uint8_t *p) {
 	return (uint16_t) (p[0] | ((uint16_t) p[1] << 8));
 }
 
+/* Check the complete Data Path wire contract. The comparison profile may
+ * change only bit 11, and must preserve country, channels, MAC and ext flags. */
+static void check_data_path(const uint8_t *tlv, uint16_t len, uint16_t social,
+			    const struct ether_addr *self) {
+	uint8_t expected[] = {0x24, 0x8f, 'C', 'N', 0, 0, 0,
+			      0, 0, 0, 0, 0, 0, 0, 0};
+#if NEKODROP_AWDL_DISABLE_UMI
+	expected[1] = 0x87;
+#endif
+	expected[5] = (uint8_t) social;
+	expected[6] = (uint8_t) (social >> 8);
+	memcpy(expected + 7, self, sizeof(*self));
+	expect(tlv && len == sizeof(expected), "Data Path has the expected wire length");
+	if (tlv && len == sizeof(expected))
+		expect(memcmp(tlv + sizeof(struct tl), expected, sizeof(expected)) == 0,
+		       "Data Path profile preserves all fields except optional UMI support");
+}
+
 static const uint8_t *find_tlv_hdr(const uint8_t *frame, int len, uint8_t want_type, uint16_t *out_len) {
 	if (len < 4)
 		return NULL;
@@ -95,6 +113,7 @@ static void check_slave_channel(struct awdl_chan chan, uint8_t expected_legacy_c
 	const struct awdl_chanseq *t18_cs = (const struct awdl_chanseq *) (t18_raw + sizeof(struct awdl_chanseq_tlv));
 	const uint8_t *t18_slots = t18_raw + sizeof(struct awdl_chanseq_tlv) + sizeof(struct awdl_chanseq);
 	uint8_t own_ch = awdl_chan_num(chan, AWDL_CHAN_ENC_OPCLASS);
+	check_data_path(t12_raw, t12_len, own_ch == 44 ? 2 : 4, &self);
 	expect(t4->master_channel == own_ch, "master role does NOT lie about master_channel=6");
 	uint16_t rem = le16toh(t4->remaining_aw_length);
 	expect(rem >= 1 && rem <= 16, "remaining_aw_length is always in 1..16");
@@ -131,6 +150,7 @@ static void check_slave_channel(struct awdl_chan chan, uint8_t expected_legacy_c
 	t18_cs = (const struct awdl_chanseq *) (t18_raw + sizeof(struct awdl_chanseq_tlv));
 	t18_slots = t18_raw + sizeof(struct awdl_chanseq_tlv) + sizeof(struct awdl_chanseq);
 	const struct awdl_data_path_state_tlv *t12 = (const struct awdl_data_path_state_tlv *) t12_raw;
+	check_data_path(t12_raw, t12_len, 7, &self);
 
 	expect(le16toh(t4->flags) == 0x1000u, "slave TLV4 flags == 0x1000");
 	expect(t4->master_channel == 6u, "slave TLV4 master_channel == 6");
@@ -175,6 +195,7 @@ static void check_slave_channel(struct awdl_chan chan, uint8_t expected_legacy_c
 	expect(pt4_raw != NULL && pt12_raw != NULL, "slave PSF carries TLV4 and TLV12");
 	expect(pt7_raw != NULL && pt7_len == 8, "slave PSF carries HT Capabilities TLV 7");
 	if (pt4_raw && pt12_raw) {
+		check_data_path(pt12_raw, t12_len, 7, &rotated_mac);
 		const struct awdl_sync_params_tlv *pt4 = (const struct awdl_sync_params_tlv *) pt4_raw;
 		const struct awdl_data_path_state_tlv *pt12 = (const struct awdl_data_path_state_tlv *) pt12_raw;
 		expect(le16toh(pt4->flags) == 0x1000u && pt4->master_channel == 6u,
