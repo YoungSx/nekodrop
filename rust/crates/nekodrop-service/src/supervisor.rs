@@ -408,6 +408,15 @@ impl SupervisorInner {
     fn effective_pin(&self)->i32 {
         if let Some((_ ,_, "pinChannel",ch))=self.trial{ch}else{self.config.pin_channel}
     }
+    fn reset_channel_selection(&mut self) {
+        self.rt.peer = None;
+        self.rt.avoid5 = false;
+        if self.effective_pin() == 0 {
+            // A channel selected for a pin or trial must not override the
+            // restored peer preference or regional automatic start channel.
+            self.channel = 0;
+        }
+    }
     fn default_start_channel(&self) -> i32 {
         match self.active_profile.as_ref().map(|p| p.chip) {
             Some(crate::card_catalog::ChipKind::Mt792x | crate::card_catalog::ChipKind::Mt7902)
@@ -561,7 +570,10 @@ pub struct SupervisorInner {
 
 impl SupervisorInner {
     fn stop_trial(&mut self, now: Instant) {
-        if self.trial.take().is_some() {
+        if let Some((_, _, key, _)) = self.trial.take() {
+            if key == "pinChannel" {
+                self.reset_channel_selection();
+            }
             self.next_trial = Some(now + Duration::from_secs(120));
             self.relaunch();
         }
@@ -952,8 +964,7 @@ impl Supervisor {
                     if let Some([ch,peer])=s.config.channel_baseline.take(){
                         s.config.pin_channel=ch;
                         s.config.peer_channel=peer;
-                        s.rt.peer=None;
-                        s.rt.avoid5=false;
+                        s.reset_channel_selection();
                         save=true;
                     }
                     if let Some(old)=s.config.radio_baseline.take(){
@@ -983,8 +994,7 @@ impl Supervisor {
                         c.channel_baseline.get_or_insert([c.pin_channel,c.peer_channel]);
                         c.pin_channel=ch;
                         if ch!=0{c.peer_channel=0;}
-                        s.rt.peer=None;
-                        s.rt.avoid5=false;
+                        s.reset_channel_selection();
                         save=true;
                     }
                     if save{s.relaunch();}
@@ -1008,6 +1018,9 @@ impl Supervisor {
                     *slot=on!=0;
                     }
                     s.trial=None;
+                    if key == "pinChannel" {
+                        s.reset_channel_selection();
+                    }
                     s.next_trial=Some(now+Duration::from_secs(120));
                     save=true;
                 }
@@ -1035,6 +1048,9 @@ impl Supervisor {
                         || s.rx_deaf.is_deaf() || !s.concurrent_fallback.is_empty()
                         || unchanged { return replies; }
                     s.trial = Some((id, now + Duration::from_secs(120), key, on));
+                    if key == "pinChannel" {
+                        s.reset_channel_selection();
+                    }
                     s.relaunch();
                 }
             }
@@ -1231,20 +1247,10 @@ impl Supervisor {
                     return replies;
                 }
                 s.config.pin_channel = ch;
-                s.rt.peer = None;
-                s.rt.avoid5 = false;
                 if ch != 0 {
                     s.config.peer_channel = 0
-                } else if matches!(
-                    s.active_profile.as_ref().map(|p| p.chip),
-                    Some(
-                        crate::card_catalog::ChipKind::Mt792x
-                            | crate::card_catalog::ChipKind::Mt7902
-                    )
-                ) && s.channel == 6
-                {
-                    s.channel = 0;
                 }
+                s.reset_channel_selection();
                 save = true;
                 s.relaunch()
             }
