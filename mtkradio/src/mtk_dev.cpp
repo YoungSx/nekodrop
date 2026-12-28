@@ -1348,6 +1348,21 @@ void MtkDevice::log_txpower() {
   log(message.str());
 }
 
+bool MtkDevice::test_txpower_limit() {
+  if (_country != "CN" || _channel != 149) {
+    log("txpower comparison skipped: requires CN and control channel 149");
+    return false;
+  }
+  const auto request = diagnostic_txpower_149();
+  if (!mcu_send(0x5d /* MCU_CE_CMD_SET_RATE_TX_POWER */, 0, MCU_Q_SET,
+                request.data(), request.size(), false)) {
+    log("txpower comparison: SET_RATE_TX_POWER could not be queued");
+    return false;
+  }
+  log("txpower comparison: queued CN 149 block, ceiling=15 dBm; firmware query follows");
+  return true;
+}
+
 bool MtkDevice::mac_init(std::string &error) {
   if (!mcu_set_eeprom()) {
     error = "MCU EFUSE_BUFFER_MODE failed";

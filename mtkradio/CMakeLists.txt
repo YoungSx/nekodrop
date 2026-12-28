@@ -28,6 +28,8 @@ target_link_libraries(nekodrop-radio-mtk PRIVATE radiocommon_sta winmm advapi32)
 
 option(MTK_TXPOWER_DIAGNOSTICS "Read firmware TX power tables once after bring-up" OFF)
 target_compile_definitions(nekodrop-radio-mtk PRIVATE MTK_TXPOWER_DIAGNOSTICS=$<BOOL:${MTK_TXPOWER_DIAGNOSTICS}>)
+option(MTK_TXPOWER_RATE_LIMIT_TEST "Diagnostic: apply a 15 dBm ceiling to CN channel 149" OFF)
+target_compile_definitions(nekodrop-radio-mtk PRIVATE MTK_TXPOWER_RATE_LIMIT_TEST=$<BOOL:${MTK_TXPOWER_RATE_LIMIT_TEST}>)
 
 add_executable(ccmp_test ../mtradio/tests/ccmp_test.cpp)
 target_compile_definitions(ccmp_test PRIVATE ${MTK_DEFS})

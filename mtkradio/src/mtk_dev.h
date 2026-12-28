@@ -106,6 +106,7 @@ public:
   bool start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t address[6]);
   // Diagnostic query only: no power table, firmware setting, or register is changed.
   void log_txpower();
+  bool test_txpower_limit();
   bool set_channel(uint8_t channel, unsigned width_mhz, uint8_t switch_reason = CH_SWITCH_NORMAL);
   /* Stage-1 soft RX re-arm (SET_RX_PATH + CHANNEL_SWITCH + RX filter + ring doorbells). */
   bool refresh_rx_path();

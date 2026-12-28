@@ -392,6 +392,9 @@ int main(int argc, char **argv) {
 #if MTK_TXPOWER_DIAGNOSTICS
   dev.log_txpower();
 #endif
+#if MTK_TXPOWER_RATE_LIMIT_TEST
+  if (dev.test_txpower_limit()) dev.log_txpower();
+#endif
 
   if (boot_test) {
     log_line("boot-test: sniffing ch " + std::to_string(channel) + " for 10 seconds...");

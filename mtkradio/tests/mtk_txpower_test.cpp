@@ -29,4 +29,17 @@ int main() {
   event[0] = 0;
   event.push_back(0); // Transport padding does not shift category offsets.
   assert(mtk::parse_txpower_event(event));
+
+  const auto request = mtk::diagnostic_txpower_149();
+  assert(request.size() == 44 + 8 * 162);
+  assert(request[0] == 0 && request[1] == 0 && request[2] == 0 && request[3] == 0);
+  assert(request[4] == 8 && request[5] == 2 && request[6] == 1);
+  assert(request[8] == 'C' && request[9] == 'N');
+  constexpr uint8_t channels[]{149, 151, 153, 155, 157, 159, 161, 165};
+  for (size_t channel = 0; channel < 8; ++channel) {
+    const size_t start = 44 + channel * 162;
+    assert(request[start] == channels[channel]);
+    for (size_t rate = 0; rate < 161; ++rate)
+      assert(request[start + 1 + rate] == (rate < 4 ? 127 : 30));
+  }
 }
