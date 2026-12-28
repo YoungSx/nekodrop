@@ -1018,9 +1018,6 @@ impl Supervisor {
                     *slot=on!=0;
                     }
                     s.trial=None;
-                    if key == "pinChannel" {
-                        s.reset_channel_selection();
-                    }
                     s.next_trial=Some(now+Duration::from_secs(120));
                     save=true;
                 }

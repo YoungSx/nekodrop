@@ -798,6 +798,31 @@ fn restoring_channel_profiles_preserves_saved_peer_and_pin_preferences() {
         assert_eq!(h.state().last_launch.as_ref().unwrap().args[0], expected.to_string());
     }
 }
+#[cfg(test)]
+#[test]
+fn committing_an_automatic_channel_trial_preserves_the_running_channel() {
+    let (s, h, t) = setup(
+        ServiceConfig { mode: NetMode::Dedicated, country: "CN".into(), pin_channel: 44, ..Default::default() },
+        ChipKind::Mt792x,
+    );
+    h.state().no_auto_saved = true;
+    s.boot();
+    s.tick(t);
+    h.line("ready on channel 44");
+    s.tick(t + sec(1));
+    s.dispatch(17, &json!({"do":"radio-trial","key":"pinChannel","on":0}), t + sec(2));
+    s.tick(t + sec(2));
+    h.line("ready on channel 149");
+    s.tick(t + sec(3));
+    let launches = h.state().ops.iter().filter(|op| *op == "radio").count();
+    assert_eq!(s.snapshot()["channel"], 149);
+    s.dispatch(17, &json!({"do":"radio-profile"}), t + sec(4));
+    s.tick(t + sec(4));
+    assert_eq!(s.snapshot()["channel"], 149);
+    assert_eq!(s.snapshot()["pinChannel"], 0);
+    assert!(s.snapshot()["radioTrial"].is_null());
+    assert_eq!(h.state().ops.iter().filter(|op| *op == "radio").count(), launches);
+}
 #[cfg_attr(test, test)]
 fn mcp_channel_trial() {
     let (s,h,t)=setup(ServiceConfig::default(),ChipKind::Iwx);
