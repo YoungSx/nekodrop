@@ -1718,6 +1718,26 @@ fn register_io_failure_during_bringup_pauses_retries_and_driver_return() {
 }
 
 #[test]
+fn recovery_fault_during_a_pending_return_sets_the_hold() {
+    for line in [
+        "shutdown: register proxy I/O failed (Windows error 31)",
+        "shutdown: could not clear emergency close operations (Windows error 31)",
+    ] {
+        let (s, h, t) = setup(
+            ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },
+            ChipKind::Mt792x,
+        );
+        boot(&s, &h, t);
+        s.dispatch(1, &json!({"do":"stop"}), t + sec(10));
+        h.line(line);
+        s.tick(t + sec(11));
+        assert!(s.lock().rt.hold, "pending return lost the hold: {line}");
+        assert!(s.lock().config.card_off_bus);
+        assert!(h.state().saved_off_bus);
+    }
+}
+
+#[test]
 fn off_bus_reported_during_handback_never_binds_vendor() {
     let (s, h, t) = setup(
         ServiceConfig { mode: NetMode::Dedicated, ..Default::default() },

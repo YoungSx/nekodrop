@@ -314,6 +314,7 @@ int main(int argc, char **argv) {
   timeBeginPeriod(1);
 
   bool probe_only = false;
+  bool verify_cleanup = false;
   bool reset_only = false;
   bool boot_test = false;
   bool no_block_ack = false;
@@ -331,6 +332,8 @@ int main(int argc, char **argv) {
     const auto next_val = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
     if (a == "--probe") {
       probe_only = true;
+    } else if (a == "--verify-cleanup") {
+      verify_cleanup = true;
     } else if (a == "--reset") {
       reset_only = true;
     } else if (a == "--boot-test") {
@@ -365,11 +368,12 @@ int main(int argc, char **argv) {
   std::string err;
 
   if (probe_only) {
-    if (!dev.probe(err)) {
+    if (!dev.probe(err, verify_cleanup)) {
       log_line("PROBE FAILED: " + err);
       return 1;
     }
-    log_line("PROBE OK! MTK chip ready for bring-up.");
+    log_line(verify_cleanup ? "PROBE RECOVERY OK! MTK cleanup verified."
+                            : "PROBE OK! MTK chip ready for bring-up.");
     return 0;
   }
 

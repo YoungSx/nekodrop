@@ -94,7 +94,7 @@ public:
   void set_stop_check(StopCheck fn) { _stopping = std::move(fn); }
 
   /* Safe hardware probe: opens RegProxy, reads MT_HW_CHIPID/REV, tests driver-own. */
-  bool probe(std::string &error);
+  bool probe(std::string &error, bool verify_cleanup = false);
 
   /* Hardware RGU whole-subsystem reset + release ownership (helps OEM mtkwlex rebind). */
   bool hard_reset(std::string &error);

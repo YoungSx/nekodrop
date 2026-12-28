@@ -9,6 +9,7 @@
 #include "mtk_patch.h"
 #include "mtk_platform.h"
 #include "mtk_dma_stop.h"
+#include "mtk_recovery.h"
 #include "mtk_wfsys_reset.h"
 
 namespace mtk {
@@ -549,7 +550,7 @@ bool MtkDevice::wfsys_reset(std::string &error) {
   return true;
 }
 
-bool MtkDevice::probe(std::string &error) {
+bool MtkDevice::probe(std::string &error, bool verify_cleanup) {
   if (!_proxy.is_open()) {
     if (!_proxy.open(error)) return false;
   }
@@ -565,6 +566,40 @@ bool MtkDevice::probe(std::string &error) {
     error = "BAR0 too small for MT7921/MT7922 (" + hex32(_proxy.bar_len()) + ", need >= 1 MiB)";
     return false;
   }
+
+  const auto check_cleanup = [&](bool disarm) {
+    struct Registers {
+      RegProxy &proxy;
+      uint32_t dma = 0;
+      uint32_t dma_config() { return dma = proxy.read32(MT_WFDMA0_GLO_CFG); }
+      bool failed() const { return proxy.failed(); }
+      bool clear_close_ops() { return proxy.set_close_ops({}); }
+    } regs{_proxy};
+    const auto cleanup = disarm ? verify_recovery_cleanup(regs) : check_recovery_dma(regs);
+    log("recovery check: DMA=" + hex32(regs.dma) +
+        " proxy_error=" + std::to_string(_proxy.error_code()));
+    switch (cleanup) {
+    case RecoveryCleanup::Verified:
+      if (disarm) log("recovery check: DMA stopped and emergency close operations cleared");
+      return true;
+    case RecoveryCleanup::RegisterIo:
+      proxy_error(error);
+      return false;
+    case RecoveryCleanup::Unreadable:
+      error = "DMA state is unreadable; recovery remains paused";
+      return false;
+    case RecoveryCleanup::DmaActive:
+      error = "DMA is still enabled or busy; recovery remains paused";
+      return false;
+    case RecoveryCleanup::CloseOpsFailed:
+      error = "could not verify emergency close operation cleanup (Windows error " +
+              std::to_string(_proxy.error_code()) + ")";
+      return false;
+    }
+    return false;
+  };
+  // Check before ownership recovery, and again after it before disarming.
+  if (verify_cleanup && !check_cleanup(false)) return false;
 
   /* Take driver ownership before reading chip ID registers. */
   if (!driver_own(error)) return false;
@@ -585,10 +620,13 @@ bool MtkDevice::probe(std::string &error) {
   log("MTK chip_id=" + hex32(_chip_id) + " hw_rev=" + hex32(_hw_rev) +
       " pcie_cfg_cmd=" + hex32(pcie_cmd) + " pcie_pm=" + hex32(pcie_pm));
 
+  if (proxy_error(error)) return false;
+
   if (_chip_id != 0x7922 && _chip_id != 0x7961 && _chip_id != 0x7920) {
     error = "unexpected MediaTek chip_id " + hex32(_chip_id);
     return false;
   }
+  if (verify_cleanup && !check_cleanup(true)) return false;
   return true;
 }
 

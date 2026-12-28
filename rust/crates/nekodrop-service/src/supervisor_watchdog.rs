@@ -706,6 +706,7 @@ impl Supervisor {
                         )
                     {
                         s.config.card_off_bus = true;
+                        s.rt.hold = true;
                         self.save(&s)
                     }
                     continue;
