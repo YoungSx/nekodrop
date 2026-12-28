@@ -8,6 +8,7 @@
 #include "mtk_dev.h"
 #include "mtk_patch.h"
 #include "mtk_platform.h"
+#include "mtk_shutdown.h"
 
 namespace mtk {
 
@@ -3653,16 +3654,22 @@ bool MtkDevice::close() {
       _proxy.set_close_ops({});
       clean = false;
     } else {
-      /* Stop WFDMA (including full WFDMA logic reset) and wait for TX/RX_DMA_BUSY == 0
-       * BEFORE resetting WFSYS and BEFORE DmaPool32 frees any AWE physical pages (#72). */
-      const bool dma_idle = dma_disable(true, err);
-      if (!dma_idle) log("shutdown: " + err);
-      // Never rely on a cached remap across the WFDMA reset either.
-      _l1_base = 0xffffffffu;
-      const bool reset = wfsys_reset(err);
-      if (!reset) log("shutdown: " + err);
-      clean = dma_idle && reset;
-      if (reset) {
+      // Match open() and RX recovery: firmware returns to ROM before a full
+      // WFDMA logic reset. DMA stays stopped before AWE pages are released.
+      const auto result = shutdown_radio(
+          [&](bool force) {
+            const bool stopped = dma_disable(force, err);
+            if (!stopped) log("shutdown: " + err);
+            return stopped;
+          },
+          [&] {
+            _l1_base = 0xffffffffu;
+            const bool reset = wfsys_reset(err);
+            if (!reset) log("shutdown: " + err);
+            return reset;
+          });
+      clean = result.clean();
+      if (clean) {
         /* Chip is cleanly halted and back in ROM-ready state; clear crash-only close_ops
          * so RpEvtFileCleanup does not re-assert WFSYS reset on normal handle close. */
         _proxy.set_close_ops({});
