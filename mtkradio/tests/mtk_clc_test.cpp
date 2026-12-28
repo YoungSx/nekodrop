@@ -3,6 +3,14 @@
 #include <cassert>
 
 int main() {
+  std::array<uint8_t, 24> eeprom{};
+  assert(mtk::clc_hardware_type(eeprom) == 0); // Native -ENODATA fallback.
+  eeprom[4] = 1;
+  eeprom[19] = 1;
+  assert(mtk::clc_hardware_type(eeprom) == 1);
+  eeprom[19] = 2;
+  assert(mtk::clc_hardware_type(eeprom) == 0);
+  assert(!mtk::clc_hardware_type(std::span(eeprom).first(23)));
   std::vector<uint8_t> firmware(16 + 26 + 12, 0);
   firmware[0] = static_cast<uint8_t>(firmware.size());
   firmware[5] = 1;

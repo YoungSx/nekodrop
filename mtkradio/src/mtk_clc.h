@@ -21,6 +21,13 @@ struct ClcTable {
 inline uint32_t clc_le32(const uint8_t *p) {
   return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
 }
+inline std::optional<uint8_t> clc_hardware_type(std::span<const uint8_t> eeprom) {
+  if (eeprom.size() < 24) return std::nullopt;
+  // mt7921_load_clc keeps hw_encap=0 when the EFUSE block is unprogrammed
+  // (-ENODATA). The reference reader checks validity, not the echoed address.
+  if (!clc_le32(eeprom.data() + 4)) return uint8_t(0);
+  return uint8_t(eeprom[8 + 11] & 1u);
+}
 // Firmware-owned CLC tables; views remain valid while the firmware bytes live.
 inline std::optional<std::vector<ClcTable>> parse_clc(std::span<const uint8_t> bytes) {
   std::vector<ClcTable> tables;

@@ -1381,10 +1381,12 @@ bool MtkDevice::initialize_clc() {
     log("CLC: EFUSE hardware-type query unavailable"); return false;
   }
   const auto *eeprom = response.data() + sizeof(MtkMcuRxd);
-  if (clc_le32(eeprom) != 0x550 || !clc_le32(eeprom + 4)) {
-    log("CLC: invalid EFUSE hardware-type response"); return false;
-  }
-  const uint8_t hardware_type = eeprom[8 + 11] & 1u;
+  const auto decoded_type = clc_hardware_type(std::span<const uint8_t>(response).subspan(sizeof(MtkMcuRxd)));
+  if (!decoded_type) { log("CLC: truncated EFUSE hardware-type response"); return false; }
+  const uint8_t hardware_type = *decoded_type;
+  log("CLC: EFUSE address=" + std::to_string(clc_le32(eeprom)) +
+      " valid=" + std::to_string(clc_le32(eeprom + 4)) +
+      " selected-type=" + std::to_string(hardware_type));
   unsigned submitted = 0;
   for (const auto &table : *tables) {
     if (table.index > 1 || (table.index == 0 && (table.type & 1u) != hardware_type)) continue;
