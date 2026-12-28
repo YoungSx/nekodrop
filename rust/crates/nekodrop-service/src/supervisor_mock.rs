@@ -740,6 +740,64 @@ fn imported_radio_profile() {
     s.dispatch(17,&json!({"do":"radio-profile","reset":true}),t+sec(4));
     for k in ["pinChannel","highThroughput","radioSaved"]{assert_eq!(s.snapshot()[k],initial[k]);}
 }
+#[cfg(test)]
+#[test]
+fn restoring_channel_profiles_resumes_automatic_selection() {
+    for country in ["CN", "DE"] {
+        for pinned in [6, 44, 149] {
+            let (s, h, t) = setup(
+                ServiceConfig { mode: NetMode::Dedicated, country: country.into(), ..Default::default() },
+                ChipKind::Mt792x,
+            );
+            h.state().no_auto_saved = true;
+            s.boot();
+            s.tick(t);
+            let original = s.snapshot()["channel"].as_i64().unwrap() as i32;
+            let card = s.snapshot()["hardwareId"].clone();
+            h.line(&format!("ready on channel {original}"));
+            s.tick(t + sec(1));
+            s.dispatch(17, &json!({"do":"radio-profile","card":card,"options":{"pinChannel":pinned}}), t + sec(2));
+            s.tick(t + sec(2));
+            h.line(&format!("ready on channel {pinned}"));
+            s.tick(t + sec(3));
+            assert_eq!(s.snapshot()["channel"], pinned);
+            s.dispatch(17, &json!({"do":"radio-profile","reset":true}), t + sec(4));
+            s.tick(t + sec(4));
+            assert_eq!(s.snapshot()["pinChannel"], 0);
+            assert_eq!(s.snapshot()["radioSaved"], false);
+            assert_eq!(
+                h.state().last_launch.as_ref().unwrap().args[0],
+                original.to_string(),
+                "country={country}, pinned={pinned}",
+            );
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn restoring_channel_profiles_preserves_saved_peer_and_pin_preferences() {
+    for (pin, peer, expected) in [(0, 44, 44), (149, 0, 149), (0, 149, 149)] {
+        let (s, h, t) = setup(
+            ServiceConfig { mode: NetMode::Dedicated, country: "CN".into(), pin_channel: pin, peer_channel: peer, ..Default::default() },
+            ChipKind::Mt792x,
+        );
+        h.state().no_auto_saved = true;
+        s.boot();
+        s.tick(t);
+        h.line(&format!("ready on channel {expected}"));
+        s.tick(t + sec(1));
+        let card = s.snapshot()["hardwareId"].clone();
+        s.dispatch(17, &json!({"do":"radio-profile","card":card,"options":{"pinChannel":6}}), t + sec(2));
+        s.tick(t + sec(2));
+        h.line("ready on channel 6");
+        s.tick(t + sec(3));
+        s.dispatch(17, &json!({"do":"radio-profile","reset":true}), t + sec(4));
+        s.tick(t + sec(4));
+        assert_eq!(s.snapshot()["pinChannel"], pin);
+        assert_eq!(s.lock().config.peer_channel, peer);
+        assert_eq!(h.state().last_launch.as_ref().unwrap().args[0], expected.to_string());
+    }
+}
 #[cfg_attr(test, test)]
 fn mcp_channel_trial() {
     let (s,h,t)=setup(ServiceConfig::default(),ChipKind::Iwx);
@@ -755,6 +813,46 @@ fn mcp_channel_trial() {
     assert_eq!(s.lock().launch_config().pin_channel,149);
     s.on_client_disconnect(17);
     assert_eq!(s.lock().effective_pin(),0);
+}
+#[cfg(test)]
+#[test]
+fn unpinning_and_canceling_channel_trials_restore_automatic_selection() {
+    for route in ["pin-channel", "radio-profile", "trial-stop", "trial-timeout", "disconnect"] {
+        let (s, h, t) = setup(
+            ServiceConfig { mode: NetMode::Dedicated, country: "CN".into(), ..Default::default() },
+            ChipKind::Mt792x,
+        );
+        h.state().no_auto_saved = true;
+        s.boot();
+        s.tick(t);
+        h.line("ready on channel 149");
+        s.tick(t + sec(1));
+        let trial = !matches!(route, "pin-channel" | "radio-profile");
+        let request = if trial {
+            json!({"do":"radio-trial","key":"pinChannel","on":44})
+        } else {
+            json!({"do":"pin-channel","channel":44})
+        };
+        s.dispatch(17, &request, t + sec(2));
+        s.tick(t + sec(2));
+        h.line("ready on channel 44");
+        s.tick(t + sec(3));
+        assert_eq!(s.snapshot()["channel"], 44, "{route}");
+        let now = t + sec(if route == "trial-timeout" { 124 } else { 4 });
+        match route {
+            "pin-channel" => { s.dispatch(17, &json!({"do":"pin-channel","channel":0}), now); }
+            "radio-profile" => {
+                let card = s.snapshot()["hardwareId"].clone();
+                s.dispatch(17, &json!({"do":"radio-profile","card":card,"options":{"pinChannel":0}}), now);
+            }
+            "trial-stop" => { s.dispatch(17, &json!({"do":"radio-trial","stop":true}), now); }
+            "disconnect" => s.on_client_disconnect(17),
+            _ => {}
+        }
+        s.tick(now);
+        assert_eq!(s.lock().effective_pin(), 0, "{route}");
+        assert_eq!(h.state().last_launch.as_ref().unwrap().args[0], "149", "{route}");
+    }
 }
 #[cfg_attr(test, test)]
 fn mcp_radio_trial() {
