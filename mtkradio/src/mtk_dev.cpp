@@ -1415,7 +1415,9 @@ bool MtkDevice::mac_init(std::string &error) {
     return false;
   }
 #if MTK_CLC_INIT_TEST
-  if (!initialize_clc()) { error = "Firmware CLC initialization failed"; return false; }
+  // A diagnostic mismatch must not make the supervisor repeatedly reset a
+  // fragile combo card. Keep the original bring-up path and record failure.
+  if (!initialize_clc()) log("CLC: initialization not applied; continuing baseline bring-up");
 #endif
 
   /* Enable Band 0 MAC engine (mt76_connac_mcu_set_mac_enable). */
