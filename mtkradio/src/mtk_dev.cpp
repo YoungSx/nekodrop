@@ -394,6 +394,8 @@ bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned t
 /* NekoDropService looks for this text: it then stops retrying and keeps the vendor driver
  * off the card (#338). Keep it in step with Supervisor.OffBusMarker. */
 static const char *const kOffBus = "the card stopped answering on PCIe (every register reads 0xffffffff)";
+static const char *const kRecoveryPowerCycle =
+    "Shut the PC down, unplug its power for a minute, then start it again.";
 
 /* The PCIe MAC, the always-on power control and the Wi-Fi subsystem all read all-ones: the
  * device is off the bus, not merely asleep or owned by the firmware. */
@@ -448,7 +450,7 @@ bool MtkDevice::log_power_state(const char *stage) {
   return true;
 }
 
-bool MtkDevice::driver_own(std::string &error) {
+bool MtkDevice::driver_own(std::string &error, bool allow_reset_recovery) {
   auto owned = [this](uint32_t &lpctl, uint32_t &rst) {
     lpctl = rr(MT_CONN_ON_LPCTL);
     rst = rr(MT_WFSYS_SW_RST_B);
@@ -488,6 +490,12 @@ bool MtkDevice::driver_own(std::string &error) {
     return false;
   }
   if (proxy_error(error)) return false;
+
+  if (!allow_reset_recovery) {
+    error = "timeout waiting for driver own; recovery remains paused. ";
+    error += kRecoveryPowerCycle;
+    return false;
+  }
 
   /* Recovery, only reached when the normal handshake already failed (#66): after Windows
    * slept in the middle of a radio start, the card came back with OWN_SYNC stuck and the
@@ -589,7 +597,8 @@ bool MtkDevice::probe(std::string &error, bool verify_cleanup) {
       error = "DMA state is unreadable; recovery remains paused";
       return false;
     case RecoveryCleanup::DmaActive:
-      error = "DMA is still enabled or busy; recovery remains paused";
+      error = "DMA is still enabled or busy; recovery remains paused. ";
+      error += kRecoveryPowerCycle;
       return false;
     case RecoveryCleanup::CloseOpsFailed:
       error = "could not verify emergency close operation cleanup (Windows error " +
@@ -599,7 +608,9 @@ bool MtkDevice::probe(std::string &error, bool verify_cleanup) {
     return false;
   };
   /* Take driver ownership before reading chip ID registers. */
-  if (!driver_own(error)) return false;
+  // A recovery probe must not escalate a failed handshake into reset writes
+  // before it has been able to verify that DMA stopped.
+  if (!driver_own(error, !verify_cleanup)) return false;
 
   _chip_id = l1_rr(MT_HW_CHIPID) & 0xffffu;
   // Linux mt7921/pci.c: MT7920 can report the MT7921 ID with HW_BOUND bit 7 set.
@@ -755,6 +766,8 @@ void MtkDevice::program_ring(const Ring &r, bool is_rx) {
 }
 
 bool MtkDevice::dma_enable(std::string &error) {
+  // mt792x_dma_enable keeps the stop sequence's DMASHDL disable/bypass policy;
+  // it enables WFDMA below without restoring the scheduler bits.
   /* Prefetch settings for MT7921/MT7922 (mt792x_dma.c lines 265-279) */
   wr(MT_WFDMA0_RX_RING0_EXT_CTRL, prefetch_val(0x000, 0x4));
   wr(MT_WFDMA0_RX_RING2_EXT_CTRL, prefetch_val(0x040, 0x4));
@@ -3777,14 +3790,17 @@ bool MtkDevice::close() {
       // Never rely on a cached remap across the WFDMA reset either.
       _l1_base = 0xffffffffu;
       const bool can_reset = log_power_state("shutdown after DMA");
-      const bool reset = can_reset && wfsys_reset(err);
-      if (!reset && can_reset) log("shutdown: " + err);
+      const bool attempted_reset = dma_idle && can_reset;
+      const bool reset = attempted_reset && wfsys_reset(err);
+      if (!reset && attempted_reset) log("shutdown: " + err);
       _l1_base = 0xffffffffu;
-      const bool responsive = can_reset && log_power_state("shutdown after WFSYS");
+      const bool responsive = can_reset && log_power_state(
+          attempted_reset ? "shutdown after WFSYS" : "shutdown without WFSYS");
       clean = dma_idle && reset && responsive;
-      if (reset || (!can_reset && !_proxy.failed())) {
-        /* Chip is cleanly halted and back in ROM-ready state; clear crash-only close_ops
-         * so RpEvtFileCleanup does not re-assert WFSYS reset on normal handle close. */
+      if (reset || (!responsive && !_proxy.failed())) {
+        /* A completed reset or verified off-bus samples (including a card lost
+         * during reset) make replay unnecessary. Keep the emergency operations
+         * armed when DMA or register I/O is still uncertain. */
         if (!clear_close_ops()) clean = false;
       }
     }

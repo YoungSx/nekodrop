@@ -28,7 +28,7 @@ pub enum RadioState {
 }
 
 const OFF_BUS_DETAIL: &str = "The Wi-Fi card stopped responding (it is off the PCIe bus). Shut the PC down, unplug its power for a minute, then start it again.";
-const CARD_RECOVERY_DETAIL: &str = "Wi-Fi driver switching is paused because the card's recovery could not be verified. Select Retry after the card has recovered.";
+const CARD_RECOVERY_DETAIL: &str = "Wi-Fi radio startup and driver switching are paused because the card's recovery could not be verified. Shut the PC down, unplug its power for a minute, then start it again.";
 
 impl RadioState {
     pub fn as_str(self) -> &'static str {

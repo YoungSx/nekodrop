@@ -13,12 +13,16 @@ struct ProbeRegisters {
   bool fail_io = false;
   bool fail_dma_io = false;
   bool clear_succeeds = true;
+  bool handshake_succeeds = true;
+  bool drop_bus_on_reset = false;
   uint32_t hidden_dma = 0xdeadfeedu;
   uint32_t dma = 0;
   uint32_t remap = 0;
   unsigned own_requests = 0;
   unsigned dma_reads = 0;
   unsigned clears = 0;
+  unsigned set_own_requests = 0;
+  unsigned wfsys_writes = 0;
   bool read_dma_before_own = false;
 } probe_regs;
 constexpr uint32_t kLpctlOffset = 0xe0010;
@@ -65,10 +69,20 @@ uint32_t RegProxy::read32(uint32_t offset) {
   return 0;
 }
 bool RegProxy::write32(uint32_t offset, uint32_t value) {
+  if (offset >= mtk::MT_HIF_REMAP_BASE_L1 && offset < mtk::MT_HIF_REMAP_BASE_L1 + 0x10000) {
+    const uint32_t address = ((probe_regs.remap & mtk::MT_HIF_REMAP_L1_MASK) << 16) |
+                             (offset - mtk::MT_HIF_REMAP_BASE_L1);
+    if (address == mtk::MT_WFSYS_SW_RST_B) {
+      ++probe_regs.wfsys_writes;
+      if (probe_regs.drop_bus_on_reset) probe_regs.off_bus = true;
+    }
+  }
   if (offset == mtk::MT_HIF_REMAP_L1) probe_regs.remap = value;
+  if (offset == mtk::MT_WFDMA0_GLO_CFG) probe_regs.dma = value;
+  if (offset == kLpctlOffset && value == mtk::PCIE_LPCR_HOST_SET_OWN) ++probe_regs.set_own_requests;
   if (offset == kLpctlOffset && value == mtk::PCIE_LPCR_HOST_CLR_OWN) {
     ++probe_regs.own_requests;
-    probe_regs.owned = true;
+    probe_regs.owned = probe_regs.handshake_succeeds;
   }
   return true;
 }
@@ -80,6 +94,19 @@ bool RegProxy::set_close_ops(const std::vector<RegOp> &ops) {
     _error_code = 31;
   }
   return probe_regs.clear_succeeds;
+}
+
+namespace mtk {
+struct MtkRecoveryTest {
+  static void prepare_shutdown(MtkDevice &dev) {
+    std::string error;
+    assert(dev._proxy.open(error));
+    probe_regs.owned = true;
+    // No physical DMA memory is allocated; only the real close path is armed.
+    dev._dma_running = true;
+    dev._rings_ready = true;
+  }
+};
 }
 
 struct Registers {
@@ -202,4 +229,44 @@ int main() {
     assert(dev.probe(error));
     assert(probe_regs.dma_reads == 0 && probe_regs.clears == 0);
   }
+
+  unsigned shutdown_failures = 0;
+  probe_regs = {};
+  probe_regs.handshake_succeeds = false;
+  {
+    MtkDevice dev([](const std::string &) {});
+    std::string error;
+    assert(!dev.probe(error, true));
+    if (!(probe_regs.own_requests > 0 && probe_regs.set_own_requests == 0 &&
+          probe_regs.wfsys_writes == 0 && probe_regs.clears == 0)) {
+      std::fputs("recovery handshake escalated to unsafe recovery writes\n", stderr);
+      ++shutdown_failures;
+    }
+  }
+
+  probe_regs = {};
+  probe_regs.dma = MT_WFDMA0_GLO_CFG_TX_DMA_BUSY;
+  {
+    MtkDevice dev([](const std::string &) {});
+    MtkRecoveryTest::prepare_shutdown(dev);
+    assert(!dev.close());
+    if (!(probe_regs.wfsys_writes == 0 && probe_regs.clears == 0)) {
+      std::fputs("busy shutdown reset WFSYS or cleared emergency operations\n", stderr);
+      ++shutdown_failures;
+    }
+  }
+
+  probe_regs = {};
+  probe_regs.drop_bus_on_reset = true;
+  {
+    MtkDevice dev([](const std::string &) {});
+    MtkRecoveryTest::prepare_shutdown(dev);
+    assert(!dev.close());
+    assert(probe_regs.off_bus && probe_regs.wfsys_writes > 0);
+    if (probe_regs.clears != 1) {
+      std::fputs("shutdown off-bus after reset kept emergency operations armed\n", stderr);
+      ++shutdown_failures;
+    }
+  }
+  assert(shutdown_failures == 0);
 }

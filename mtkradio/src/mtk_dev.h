@@ -183,10 +183,11 @@ public:
   bool use_long_tx_amsdu(const uint8_t mac[6], uint16_t max_mpdu);
 
 private:
+  friend struct MtkRecoveryTest;
   uint32_t translate_addr(uint32_t addr);
   uint32_t remap_l1(uint32_t addr);
 
-  bool driver_own(std::string &error);
+  bool driver_own(std::string &error, bool allow_reset_recovery = true);
   bool wfsys_reset(std::string &error);
   bool off_bus();
   bool proxy_error(std::string &error) const;

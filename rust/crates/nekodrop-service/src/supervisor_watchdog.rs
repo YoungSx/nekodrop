@@ -707,7 +707,9 @@ impl Supervisor {
                     {
                         s.config.card_off_bus = true;
                         s.rt.hold = true;
-                        self.save(&s)
+                        self.save(&s);
+                        drop(s);
+                        self.log(&format!("radio: {}", output.line));
                     }
                     continue;
                 }
