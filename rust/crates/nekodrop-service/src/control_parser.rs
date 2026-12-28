@@ -246,6 +246,7 @@ fn parse_legacy_line(text: &str, events: &mut Vec<RadioControlEvent>) {
     }
     if text.contains("could not clear emergency close operations")
         || text.contains("could not register emergency close operations")
+        || text.contains("shutdown: DMA stop could not be verified")
     {
         events.push(RadioControlEvent::Fault {
             kind: "shutdown_cleanup".into(),
@@ -379,6 +380,7 @@ mod tests {
         for (line, expected) in [
             ("bring-up failed: register proxy I/O failed (Windows error 31)", "register_io"),
             ("shutdown: could not clear emergency close operations (Windows error 31)", "shutdown_cleanup"),
+            ("shutdown: DMA stop could not be verified", "shutdown_cleanup"),
             ("bring-up failed: could not register emergency close operations (Windows error 31)", "shutdown_cleanup"),
         ] {
             let events = parse_radio_line(line);

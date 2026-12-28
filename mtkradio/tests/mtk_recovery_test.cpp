@@ -247,9 +247,13 @@ int main() {
   probe_regs = {};
   probe_regs.dma = MT_WFDMA0_GLO_CFG_TX_DMA_BUSY;
   {
-    MtkDevice dev([](const std::string &) {});
+    bool recovery_fault = false;
+    MtkDevice dev([&](const std::string &line) {
+      recovery_fault |= line == "shutdown: DMA stop could not be verified";
+    });
     MtkRecoveryTest::prepare_shutdown(dev);
     assert(!dev.close());
+    assert(recovery_fault);
     if (!(probe_regs.wfsys_writes == 0 && probe_regs.clears == 0)) {
       std::fputs("busy shutdown reset WFSYS or cleared emergency operations\n", stderr);
       ++shutdown_failures;

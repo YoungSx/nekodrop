@@ -3786,7 +3786,10 @@ bool MtkDevice::close() {
       /* Stop WFDMA (including full WFDMA logic reset) and wait for TX/RX_DMA_BUSY == 0
        * BEFORE resetting WFSYS and BEFORE DmaPool32 frees any AWE physical pages (#72). */
       const bool dma_idle = dma_disable(true, err);
-      if (!dma_idle) log("shutdown: " + err);
+      if (!dma_idle) {
+        log("shutdown: " + err);
+        log("shutdown: DMA stop could not be verified");
+      }
       // Never rely on a cached remap across the WFDMA reset either.
       _l1_base = 0xffffffffu;
       const bool can_reset = log_power_state("shutdown after DMA");

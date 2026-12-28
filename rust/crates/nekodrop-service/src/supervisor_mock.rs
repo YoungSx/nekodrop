@@ -1671,6 +1671,7 @@ fn uncertain_mtk_shutdown_blocks_driver_switching_even_with_zero_exit() {
     for line in [
         "shutdown: register proxy I/O failed (Windows error 31)",
         "shutdown: could not clear emergency close operations (Windows error 31)",
+        "shutdown: DMA stop could not be verified",
     ] {
         for (dirty, restart) in [(false, false), (true, false), (false, true), (true, true)] {
             let (s, h, t) = setup(
