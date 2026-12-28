@@ -567,7 +567,7 @@ bool MtkDevice::probe(std::string &error, bool verify_cleanup) {
     return false;
   }
 
-  const auto check_cleanup = [&](bool disarm) {
+  const auto check_cleanup = [&]() {
     struct Registers {
       RegProxy &proxy;
       uint32_t dma = 0;
@@ -575,12 +575,12 @@ bool MtkDevice::probe(std::string &error, bool verify_cleanup) {
       bool failed() const { return proxy.failed(); }
       bool clear_close_ops() { return proxy.set_close_ops({}); }
     } regs{_proxy};
-    const auto cleanup = disarm ? verify_recovery_cleanup(regs) : check_recovery_dma(regs);
+    const auto cleanup = verify_recovery_cleanup(regs);
     log("recovery check: DMA=" + hex32(regs.dma) +
         " proxy_error=" + std::to_string(_proxy.error_code()));
     switch (cleanup) {
     case RecoveryCleanup::Verified:
-      if (disarm) log("recovery check: DMA stopped and emergency close operations cleared");
+      log("recovery check: DMA stopped and emergency close operations cleared");
       return true;
     case RecoveryCleanup::RegisterIo:
       proxy_error(error);
@@ -598,9 +598,6 @@ bool MtkDevice::probe(std::string &error, bool verify_cleanup) {
     }
     return false;
   };
-  // Check before ownership recovery, and again after it before disarming.
-  if (verify_cleanup && !check_cleanup(false)) return false;
-
   /* Take driver ownership before reading chip ID registers. */
   if (!driver_own(error)) return false;
 
@@ -626,7 +623,9 @@ bool MtkDevice::probe(std::string &error, bool verify_cleanup) {
     error = "unexpected MediaTek chip_id " + hex32(_chip_id);
     return false;
   }
-  if (verify_cleanup && !check_cleanup(true)) return false;
+  // Firmware ownership can hide WFDMA registers. Check only after driver-own
+  // succeeds; its initial I/O and off-bus checks still gate the handshake.
+  if (verify_cleanup && !check_cleanup()) return false;
   return true;
 }
 
