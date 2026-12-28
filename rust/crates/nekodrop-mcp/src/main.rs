@@ -94,6 +94,9 @@ fn ask(req: &Value) -> io::Result<Value> {
 fn host(name: &str, args: &Value) -> Result<Value, &'static str> {
     let v = ask(&json!({"name":name,"arguments":args}))
         .map_err(|_| "Open nekodrop → AI assistant → Enable MCP, then retry.")?;
+    host_reply(v)
+}
+fn host_reply(v: Value) -> Result<Value, &'static str> {
     if v.get("error").is_some() {
         return Err(match v["error"].as_str() {
             Some("report_save_failed") => "Could not save. Use prepare_feedback with kind=group for the full report in chat.",
@@ -117,7 +120,8 @@ fn host(name: &str, args: &Value) -> Result<Value, &'static str> {
             Some("invalid_theme") => "Send the theme as a JSON object. Run theme_check for the reason.",
             Some("nothing_to_undo") => "No recent change.",
             Some("configuration_changed") => "Setting changed since last edit.",
-            _ => "Request rejected or not verified. Read overview again.",
+                Some("folder_unsupported") => "Folders cannot be sent directly. Archive the folder, then send the archive file.",
+                _ => "Request rejected or not verified. Read overview again.",
         });
     }
     Ok(v)
@@ -464,6 +468,13 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_rejection_explains_how_to_send_it() {
+        let error = host_reply(json!({"error":"folder_unsupported"})).unwrap_err();
+        assert!(error.contains("Archive the folder"));
+        assert!(error.contains("send the archive file"));
+        assert_eq!(host_reply(json!({"status":"requested"})), Ok(json!({"status":"requested"})));
+    }
     #[test]
     fn wiki() {
         assert!(search("iPhone 搜不到电脑")
