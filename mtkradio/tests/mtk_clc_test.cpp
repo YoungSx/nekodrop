@@ -25,10 +25,24 @@ int main() {
   const auto &rule = table.rules.front();
   assert(rule.country[0] == 'C' && rule.country[1] == 'N');
   const auto command = mtk::clc_command(table, rule, 0);
-  assert(command.size() == 96 && command[0] == 1 && command[4] == 0);
-  assert(command[8] == 'C' && command[9] == 'N' && command[10] == '-' && command[11] == 'B');
-  assert(command[13] == 0xff && command[76] == 1 && command[95] == 20);
-  for (size_t i = 14; i < 76; ++i) assert(command[i] == 0);
+  assert(command && command->size() == 96 && (*command)[0] == 1 && (*command)[4] == 0);
+  assert((*command)[2] == 96 && (*command)[3] == 0); // Native __mcu_set_clc wire length.
+  assert((*command)[8] == 'C' && (*command)[9] == 'N' && (*command)[10] == '-' && (*command)[11] == 'B');
+  assert((*command)[13] == 0xff && (*command)[76] == 1 && (*command)[95] == 20);
+  for (size_t i = 14; i < 76; ++i) assert((*command)[i] == 0);
+  std::vector<uint8_t> large_payload(512, 0x5a); // An observed CN rule uses both length bytes.
+  auto large_rule = rule;
+  large_rule.payload = large_payload;
+  const auto large_command = mtk::clc_command(table, large_rule, 0);
+  assert(large_command && large_command->size() == 588);
+  assert((*large_command)[2] == 0x4c && (*large_command)[3] == 0x02);
+  large_payload.resize(65535 - mtk::kClcCommandHeaderBytes);
+  large_rule.payload = large_payload;
+  const auto max_command = mtk::clc_command(table, large_rule, 0);
+  assert(max_command && (*max_command)[2] == 0xff && (*max_command)[3] == 0xff);
+  large_payload.push_back(0);
+  large_rule.payload = large_payload;
+  assert(!mtk::clc_command(table, large_rule, 0));
   for (size_t i = 0; i < firmware.size(); ++i)
     assert(!mtk::parse_clc(std::span(firmware).first(i)) || i == 0);
   firmware[20] = 255;

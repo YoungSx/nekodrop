@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <utility>
@@ -51,10 +52,16 @@ inline std::optional<std::vector<ClcTable>> parse_clc(std::span<const uint8_t> b
   }
   return tables;
 }
-inline std::vector<uint8_t> clc_command(const ClcTable &table, const ClcRule &rule, uint8_t environment) {
+inline constexpr size_t kClcCommandHeaderBytes = 76;
+inline std::optional<std::vector<uint8_t>> clc_command(const ClcTable &table, const ClcRule &rule, uint8_t environment) {
   // mt7921 __mcu_set_clc: no event/DTS capability, no ACPI override, invalid MTCL.
-  std::vector<uint8_t> command(76 + rule.payload.size(), 0);
+  if (rule.payload.size() > std::numeric_limits<uint16_t>::max() - kClcCommandHeaderBytes)
+    return std::nullopt;
+  std::vector<uint8_t> command(kClcCommandHeaderBytes + rule.payload.size(), 0);
   command[0] = 1;
+  // The firmware consumes the complete request length, including its header.
+  command[2] = static_cast<uint8_t>(command.size());
+  command[3] = static_cast<uint8_t>(command.size() >> 8);
   command[4] = table.index;
   command[5] = environment;
   command[8] = rule.country[0];
@@ -62,7 +69,7 @@ inline std::vector<uint8_t> clc_command(const ClcTable &table, const ClcRule &ru
   command[10] = rule.variant[0];
   command[11] = rule.variant[1];
   command[13] = 0xff;
-  std::copy(rule.payload.begin(), rule.payload.end(), command.begin() + 76);
+  std::copy(rule.payload.begin(), rule.payload.end(), command.begin() + kClcCommandHeaderBytes);
   return command;
 }
 } // namespace mtk

@@ -1399,8 +1399,9 @@ bool MtkDevice::initialize_clc() {
     for (const auto &rule : table.rules) {
       if (rule.country != country) continue;
       const auto command = clc_command(table, rule, country_found ? 0 : 1);
+      if (!command) { log("CLC: firmware rule exceeds request length field"); return false; }
       if (!mcu_send(0x5c /* MCU_CE_CMD_SET_CLC */, 0, MCU_Q_SET,
-                    command.data(), command.size(), false)) return false;
+                    command->data(), command->size(), false)) return false;
       ++submitted;
       log("CLC: queued firmware rule country=" + std::string(country.begin(), country.end()) +
           " variant=" + std::string(rule.variant.begin(), rule.variant.end()) +
