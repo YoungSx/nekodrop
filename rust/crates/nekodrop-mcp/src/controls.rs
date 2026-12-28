@@ -44,7 +44,7 @@ pub static TOOLS: &[Tool] = &[
         "清空待发送列表",
         "Clear the staging list without deleting any files."
     ),
-    tool!("send_files",Write,"发送文件或文件夹","Send absolute local file or folder paths to a peer from devices_list.","device":"id","paths":"paths"),
+    tool!("send_files",Write,"发送文件","Send absolute local regular-file paths to a peer from devices_list. Folders must be archived first.","device":"id","paths":"paths"),
     tool!("send_text",Write,"发送文本","Send text as a UTF-8 file.","device":"id","text":"text"),
     tool!("send_link",Write,"发送网页链接","Send an HTTP(S) link.","device":"id","url":"text"),
     tool!("send_clipboard",Write,"发送当前剪贴板内容","Send the current clipboard using native paste conversion without reading it back to the model.","device":"id"),

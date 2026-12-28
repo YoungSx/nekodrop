@@ -2,7 +2,11 @@
 //! The desktop resolves opaque IDs and rechecks targets after asynchronous I/O.
 use super::{Access, Call, Desktop, Snapshot, authorize, now, radio};
 use crate::live::Action;
-use nekodrop_core::{history::TransferHistory, settings::Settings};
+use nekodrop_core::{
+    history::TransferHistory,
+    media_and_folders::{SendProblemKind, SendRules},
+    settings::Settings,
+};
 use nekodrop_mcp::controls::{Access as Scope, Tool};
 use nekodrop_win_shell::clipboard;
 use serde_json::{Value, json};
@@ -403,6 +407,12 @@ fn send(name: &str, a: &Value, s: &Snapshot, check: Check, draft: &mut Draft) ->
         })
     {
         return Err(BAD);
+    }
+    if let Some(problem) = SendRules::check(&files) {
+        return Err(match problem.kind {
+            SendProblemKind::Folder => "folder_unsupported",
+            _ => BAD,
+        });
     }
     Ok(Run(Action::Transfer(
         "send_to_devices",
@@ -857,6 +867,23 @@ fn plan(name: &str, a: &Value, s: &mut Snapshot, d: &Desktop, busy: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_send_rejects_directories_before_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut state = Snapshot::default();
+        state.devices.push(json!({"id":"peer","generation":"current","protocol":"airdrop"}));
+        let mut draft = Draft::default();
+        let directory = json!({"device":"peer","paths":[dir.path()]});
+        assert!(matches!(send("send_files", &directory, &state, &|| Ok(()), &mut draft), Err("folder_unsupported")));
+        let mixed = json!({"device":"peer","paths":[file.path(),dir.path()]});
+        assert!(matches!(send("send_files", &mixed, &state, &|| Ok(()), &mut draft), Err("folder_unsupported")));
+        let regular = json!({"device":"peer","paths":[file.path()]});
+        assert!(matches!(send("send_files", &regular, &state, &|| Ok(()), &mut draft), Ok(Run(Action::Transfer("send_to_devices", _)))));
+        let duplicate = json!({"device":"peer","paths":[file.path(),file.path()]});
+        assert!(matches!(send("send_files", &duplicate, &state, &|| Ok(()), &mut draft), Err(BAD)));
+        assert!(draft.0.is_none());
+    }
     #[test]
     fn permission_and_credential_fields_are_not_preferences() {
         for k in [
