@@ -8,6 +8,7 @@
 #include "mtk_dev.h"
 #include "mtk_patch.h"
 #include "mtk_platform.h"
+#include "mtk_txpower.h"
 
 namespace mtk {
 
@@ -1310,6 +1311,41 @@ bool MtkDevice::mcu_set_eeprom() {
   } req{0 /* EE_MODE_EFUSE */, 0 /* EE_FORMAT_WHOLE */, 0};
   return mcu_send(MCU_CMD_EXT_CID, MCU_EXT_CMD_EFUSE_BUFFER_MODE, MCU_Q_SET, &req, sizeof(req),
                   true);
+}
+
+void MtkDevice::log_txpower() {
+  // mt7921_get_txpwr_info: zeroed version/action/length/DBDC request.
+  const std::array<uint8_t, 8> request{};
+  std::vector<uint8_t> response;
+  if (!mcu_send(0xd0 /* MCU_CE_CMD_GET_TXPWR */, 0, MCU_Q_SET,
+                request.data(), request.size(), true, &response, 1000)) {
+    log("txpower: GET_TXPWR unavailable (no response); no power settings changed");
+    return;
+  }
+  if (response.size() < sizeof(MtkMcuRxd)) {
+    log("txpower: truncated MCU response; no power settings changed");
+    return;
+  }
+  const auto power = parse_txpower_event(std::span<const uint8_t>(response).subspan(sizeof(MtkMcuRxd)));
+  if (!power) {
+    log("txpower: unsupported GET_TXPWR event, bytes=" + std::to_string(response.size()));
+    return;
+  }
+  std::ostringstream message;
+  message << "txpower: channel=" << unsigned(power->channel) << " unit=half-dBm";
+  constexpr const char *names[] = {"user", "eeprom", "mac"};
+  for (size_t table = 0; table < power->tables.size(); ++table) {
+    message << " " << names[table] << ".channel=" << unsigned(power->tables[table].channel);
+    message << " " << names[table] << ".ofdm=[";
+    for (size_t rate = 4; rate < 12; ++rate) {
+      if (rate != 4) message << ',';
+      const auto value = power->tables[table].rates[rate];
+      if (value == 127) message << "NA";
+      else message << value;
+    }
+    message << ']';
+  }
+  log(message.str());
 }
 
 bool MtkDevice::mac_init(std::string &error) {

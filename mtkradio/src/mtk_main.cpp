@@ -389,6 +389,10 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+#if MTK_TXPOWER_DIAGNOSTICS
+  dev.log_txpower();
+#endif
+
   if (boot_test) {
     log_line("boot-test: sniffing ch " + std::to_string(channel) + " for 10 seconds...");
     const uint8_t test_awdl_frame[36] = {
