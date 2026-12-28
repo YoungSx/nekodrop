@@ -8,7 +8,7 @@
 #include "mtk_dev.h"
 #include "mtk_patch.h"
 #include "mtk_platform.h"
-#include "mtk_shutdown.h"
+#include "mtk_dma_stop.h"
 
 namespace mtk {
 
@@ -523,24 +523,11 @@ bool MtkDevice::probe(std::string &error) {
  * WFDMA Ring Setup & Polling
  * -------------------------------------------------------------------------- */
 bool MtkDevice::dma_disable(bool force, std::string &error) {
-  clear(MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN |
-                               MT_WFDMA0_GLO_CFG_CSR_DISP_BASE_PTR_CHAIN_EN |
-                               MT_WFDMA0_GLO_CFG_OMIT_TX_INFO | MT_WFDMA0_GLO_CFG_OMIT_RX_INFO |
-                               MT_WFDMA0_GLO_CFG_OMIT_RX_INFO_PFET2);
-  if (!poll_reg(MT_WFDMA0_GLO_CFG,
-                MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY, 0, 500)) {
+  if (!disable_wfdma(*this, force)) {
     error = "WFDMA failed to go idle";
     return false;
   }
 
-  /* Disable interrupts (we poll in user mode). */
-  wr(MT_WFDMA0_HOST_INT_ENA, 0);
-  wr(MT_PCIE_MAC_INT_ENABLE, 0);
-
-  if (force) {
-    clear(MT_WFDMA0_RST, MT_WFDMA0_RST_DMASHDL_ALL_RST | MT_WFDMA0_RST_LOGIC_RST);
-    set(MT_WFDMA0_RST, MT_WFDMA0_RST_DMASHDL_ALL_RST | MT_WFDMA0_RST_LOGIC_RST);
-  }
   _dma_running = false;
   _tx_pending_kick = false;
   return true;
@@ -3654,22 +3641,16 @@ bool MtkDevice::close() {
       _proxy.set_close_ops({});
       clean = false;
     } else {
-      // Match open() and RX recovery: firmware returns to ROM before a full
-      // WFDMA logic reset. DMA stays stopped before AWE pages are released.
-      const auto result = shutdown_radio(
-          [&](bool force) {
-            const bool stopped = dma_disable(force, err);
-            if (!stopped) log("shutdown: " + err);
-            return stopped;
-          },
-          [&] {
-            _l1_base = 0xffffffffu;
-            const bool reset = wfsys_reset(err);
-            if (!reset) log("shutdown: " + err);
-            return reset;
-          });
-      clean = result.clean();
-      if (clean) {
+      /* Stop WFDMA (including full WFDMA logic reset) and wait for TX/RX_DMA_BUSY == 0
+       * BEFORE resetting WFSYS and BEFORE DmaPool32 frees any AWE physical pages (#72). */
+      const bool dma_idle = dma_disable(true, err);
+      if (!dma_idle) log("shutdown: " + err);
+      // Never rely on a cached remap across the WFDMA reset either.
+      _l1_base = 0xffffffffu;
+      const bool reset = wfsys_reset(err);
+      if (!reset) log("shutdown: " + err);
+      clean = dma_idle && reset;
+      if (reset) {
         /* Chip is cleanly halted and back in ROM-ready state; clear crash-only close_ops
          * so RpEvtFileCleanup does not re-assert WFSYS reset on normal handle close. */
         _proxy.set_close_ops({});
