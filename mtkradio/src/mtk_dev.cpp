@@ -9,6 +9,7 @@
 #include "mtk_patch.h"
 #include "mtk_platform.h"
 #include "mtk_dma_stop.h"
+#include "mtk_wfsys_reset.h"
 
 namespace mtk {
 
@@ -425,6 +426,27 @@ bool MtkDevice::clear_close_ops() {
   return true;
 }
 
+bool MtkDevice::log_power_state(const char *stage) {
+  const uint32_t pm = _proxy.read32(MT_PCIE_MAC_PM);
+  const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
+  const uint32_t rst = rr(MT_WFSYS_SW_RST_B);
+  const uint32_t dma = rr(MT_WFDMA0_GLO_CFG);
+  const uint32_t ext = rr(MT_WFDMA0_GLO_CFG_EXT0);
+  log(std::string(stage) + ": PCIe_PM=" + hex32(pm) + " LPCTL=" + hex32(lpctl) +
+      " WFSYS_RST=" + hex32(rst) + " DMA=" + hex32(dma) + " DMA_EXT=" + hex32(ext) +
+      " proxy_error=" + std::to_string(_proxy.error_code()));
+  if (pm == 0xffffffffu && lpctl == 0xffffffffu && rst == 0xffffffffu && !_proxy.failed()) {
+    log(kOffBus);
+    return false;
+  }
+  std::string error;
+  if (proxy_error(error)) {
+    log(std::string(stage) + ": " + error);
+    return false;
+  }
+  return true;
+}
+
 bool MtkDevice::driver_own(std::string &error) {
   auto owned = [this](uint32_t &lpctl, uint32_t &rst) {
     lpctl = rr(MT_CONN_ON_LPCTL);
@@ -449,7 +471,16 @@ bool MtkDevice::driver_own(std::string &error) {
   /* If already driver-owned (OWN_SYNC == 0 and WFSYS_RST valid), do NOT write CLR_OWN again:
    * writing redundant CLR_OWN while in ROM mode can desync the ROM's LPCTL state machine. */
   uint32_t lpctl = 0, rst = 0;
-  if (owned(lpctl, rst)) return true;
+  const bool already_owned = owned(lpctl, rst);
+  const uint32_t pm = _proxy.read32(MT_PCIE_MAC_PM);
+  log("driver own initial: PCIe_PM=" + hex32(pm) + " LPCTL=" + hex32(lpctl) +
+      " WFSYS_RST=" + hex32(rst) + " proxy_error=" + std::to_string(_proxy.error_code()));
+  if (already_owned && !_proxy.failed()) return true;
+  if (proxy_error(error)) return false;
+  if (pm == 0xffffffffu && lpctl == 0xffffffffu && rst == 0xffffffffu) {
+    error = kOffBus;
+    return false;
+  }
   if (handshake(500, lpctl, rst)) return true;
   if (off_bus()) {
     error = kOffBus;
@@ -487,15 +518,26 @@ bool MtkDevice::driver_own(std::string &error) {
 
 bool MtkDevice::wfsys_reset(std::string &error) {
   if (proxy_error(error)) return false;
-  /* Exact match to upstream mt792x_wfsys_reset_default():
+  struct Registers {
+    MtkDevice &device;
+    RegProxy &proxy;
+    uint32_t &remap;
+    bool failed() const { return proxy.failed(); }
+    void invalidate_remap() { remap = 0xffffffffu; }
+    void clear(uint32_t address, uint32_t bits) { device.clear(address, bits); }
+    void set(uint32_t address, uint32_t bits) { device.set(address, bits); }
+    bool poll_reg(uint32_t address, uint32_t mask, uint32_t want, unsigned timeout) {
+      return device.poll_reg(address, mask, want, timeout);
+    }
+    void sleep_ms(unsigned ms) { plat::sleep_ms(ms); }
+  } regs{*this, _proxy, _l1_base};
+  /* Match the timing of upstream mt792x_wfsys_reset_default():
    * toggle WFSYS_SW_RST_B and wait for WFSYS_SW_INIT_DONE + 50 ms ROM boot.
    * Do NOT write SET_OWN or redundant CLR_OWN, and do NOT poll MISC==1 (it stays 0 until FW). */
-  clear(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
-  plat::sleep_ms(50);
-  set(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
   /* 2 s, not 500 ms: an MT7921 taken back after an idle spell was still at RST=1 then (#338).
    * A card that is ready sooner is not held up. */
-  if (!poll_reg(MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 2000)) {
+  if (!reset_wfsys(regs)) {
+    if (proxy_error(error)) return false;
     if (off_bus()) {
       error = kOffBus;
       return false;
@@ -504,7 +546,6 @@ bool MtkDevice::wfsys_reset(std::string &error) {
     error = "timeout waiting for WFSYS_SW_INIT_DONE (RST=" + hex32(rr(MT_WFSYS_SW_RST_B)) + ")";
     return false;
   }
-  plat::sleep_ms(50);
   return true;
 }
 
@@ -1457,8 +1498,16 @@ bool MtkDevice::open(const Options &options, std::string &error) {
   set(MT_PCIE_MAC_PM, MT_PCIE_MAC_PM_L0S_DIS);
   std::string dma_error;
   if (!dma_disable(false, dma_error)) log("note: " + dma_error + " before the subsystem reset");
+  if (!log_power_state("bring-up before WFSYS")) {
+    if (!proxy_error(error)) error = kOffBus;
+    return false;
+  }
   /* Reset WF subsystem out of any previous OS driver firmware state into clean ROM boot. */
   if (!wfsys_reset(error)) return false;
+  if (!log_power_state("bring-up after WFSYS")) {
+    if (!proxy_error(error)) error = kOffBus;
+    return false;
+  }
   if (!driver_own(error)) return false;
   if (!dma_init(error)) return false;
   if (!load_firmware(options.firmware_dir, error)) return false;
@@ -3674,6 +3723,7 @@ bool MtkDevice::close() {
           " MDP_DCR0=" + hex32(rr(MT_MDP_DCR0)));
     }
     std::string err;
+    log_power_state("shutdown before DMA");
     /* Nothing to halt on a card that left the bus, and no more register writes to it (#338). */
     if (off_bus()) {
       log(kOffBus);
@@ -3689,10 +3739,13 @@ bool MtkDevice::close() {
       if (!dma_idle) log("shutdown: " + err);
       // Never rely on a cached remap across the WFDMA reset either.
       _l1_base = 0xffffffffu;
-      const bool reset = wfsys_reset(err);
-      if (!reset) log("shutdown: " + err);
-      clean = dma_idle && reset;
-      if (reset) {
+      const bool can_reset = log_power_state("shutdown after DMA");
+      const bool reset = can_reset && wfsys_reset(err);
+      if (!reset && can_reset) log("shutdown: " + err);
+      _l1_base = 0xffffffffu;
+      const bool responsive = can_reset && log_power_state("shutdown after WFSYS");
+      clean = dma_idle && reset && responsive;
+      if (reset || (!can_reset && !_proxy.failed())) {
         /* Chip is cleanly halted and back in ROM-ready state; clear crash-only close_ops
          * so RpEvtFileCleanup does not re-assert WFSYS reset on normal handle close. */
         if (!clear_close_ops()) clean = false;

@@ -191,6 +191,7 @@ private:
   bool off_bus();
   bool proxy_error(std::string &error) const;
   bool clear_close_ops();
+  bool log_power_state(const char *stage);
   bool dma_disable(bool force, std::string &error);
   bool dma_init(std::string &error);
   bool dma_enable(std::string &error);
