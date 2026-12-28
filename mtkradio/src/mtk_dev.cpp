@@ -9,6 +9,7 @@
 #include "mtk_patch.h"
 #include "mtk_platform.h"
 #include "mtk_txpower.h"
+#include "mtk_clc.h"
 
 namespace mtk {
 
@@ -1187,6 +1188,7 @@ bool MtkDevice::load_patch(const std::string &path, std::string &error) {
 }
 
 bool MtkDevice::load_ram(const std::string &path, std::string &error) {
+  _clc_data.clear();
   std::vector<uint8_t> fw;
   if (!read_file_bytes(path, fw, error)) return false;
   if (fw.size() < sizeof(MtkFwTrailer)) {
@@ -1217,6 +1219,9 @@ bool MtkDevice::load_ram(const std::string &path, std::string &error) {
     if (offset + len > fw.size()) {
       error = "RAM region out of bounds";
       return false;
+    }
+    if ((reg->feature_set & FW_FEATURE_NON_DL) && reg->type == 2) {
+      _clc_data.insert(_clc_data.end(), fw.begin() + offset, fw.begin() + offset + len);
     }
     if (!(reg->feature_set & FW_FEATURE_NON_DL)) {
       if (reg->feature_set & FW_FEATURE_OVERRIDE_ADDR) override_addr = addr;
@@ -1363,11 +1368,55 @@ bool MtkDevice::test_txpower_limit() {
   return true;
 }
 
+bool MtkDevice::initialize_clc() {
+  if (_clc_data.empty()) { log("CLC: firmware has no calibration tables"); return true; }
+  const auto tables = parse_clc(_clc_data);
+  if (!tables) { log("CLC: malformed firmware calibration table"); return false; }
+  // Read-only EFUSE_ACCESS of the hardware encapsulation selector at 0x55b.
+  std::array<uint8_t, 24> request{};
+  request[0] = 0x50; request[1] = 0x05;
+  std::vector<uint8_t> response;
+  if (!mcu_send(MCU_CMD_EXT_CID, 0x01, MCU_Q_QUERY, request.data(), request.size(), true, &response, 1000) ||
+      response.size() < sizeof(MtkMcuRxd) + 24) {
+    log("CLC: EFUSE hardware-type query unavailable"); return false;
+  }
+  const auto *eeprom = response.data() + sizeof(MtkMcuRxd);
+  if (clc_le32(eeprom) != 0x550 || !clc_le32(eeprom + 4)) {
+    log("CLC: invalid EFUSE hardware-type response"); return false;
+  }
+  const uint8_t hardware_type = eeprom[8 + 11] & 1u;
+  unsigned submitted = 0;
+  for (const auto &table : *tables) {
+    if (table.index > 1 || (table.index == 0 && (table.type & 1u) != hardware_type)) continue;
+    bool country_found = false;
+    for (const auto &rule : table.rules)
+      country_found |= rule.country[0] == uint8_t(_country[0]) && rule.country[1] == uint8_t(_country[1]);
+    const std::array<uint8_t, 2> country = country_found
+        ? std::array<uint8_t, 2>{uint8_t(_country[0]), uint8_t(_country[1])}
+        : std::array<uint8_t, 2>{'0', '0'};
+    for (const auto &rule : table.rules) {
+      if (rule.country != country) continue;
+      const auto command = clc_command(table, rule, country_found ? 0 : 1);
+      if (!mcu_send(0x5c /* MCU_CE_CMD_SET_CLC */, 0, MCU_Q_SET,
+                    command.data(), command.size(), false)) return false;
+      ++submitted;
+      log("CLC: queued firmware rule country=" + std::string(country.begin(), country.end()) +
+          " variant=" + std::string(rule.variant.begin(), rule.variant.end()) +
+          " bytes=" + std::to_string(rule.payload.size()));
+    }
+  }
+  log("CLC: hardware-type=" + std::to_string(hardware_type) + " rules=" + std::to_string(submitted));
+  return submitted != 0;
+}
+
 bool MtkDevice::mac_init(std::string &error) {
   if (!mcu_set_eeprom()) {
     error = "MCU EFUSE_BUFFER_MODE failed";
     return false;
   }
+#if MTK_CLC_INIT_TEST
+  if (!initialize_clc()) { error = "Firmware CLC initialization failed"; return false; }
+#endif
 
   /* Enable Band 0 MAC engine (mt76_connac_mcu_set_mac_enable). */
   struct {

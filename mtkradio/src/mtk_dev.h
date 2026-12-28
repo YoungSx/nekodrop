@@ -227,6 +227,7 @@ private:
   /* MAC / Channel / RX parsing / Hardware RX Block Ack */
   bool mac_init(std::string &error);
   bool mcu_set_eeprom();
+  bool initialize_clc();
   bool mcu_set_chan_cmd(uint8_t ext_cid, uint8_t ch, unsigned width_mhz,
                         uint8_t switch_reason = CH_SWITCH_NORMAL);
   bool add_omac(uint8_t omac, const uint8_t addr[6], const uint8_t bssid[6], bool enable);
@@ -312,6 +313,7 @@ private:
   RegProxy _proxy;
 
   uint32_t _chip_id = 0;
+  std::vector<uint8_t> _clc_data;
   uint32_t _hw_rev = 0;
   uint32_t _l1_base = 0xffffffffu;
   uint8_t _mcu_seq = 0;

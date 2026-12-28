@@ -11,27 +11,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        power-limit: ['OFF', 'ON']
+        clc: ['OFF', 'ON']
     steps:
       - uses: actions/checkout@v4
       - name: Build radio and verify the firmware power parser
         shell: pwsh
         env:
-          POWER_LIMIT: ${{ matrix.power-limit }}
+          CLC: ${{ matrix.clc }}
         run: |
           $ErrorActionPreference = 'Stop'
           . ./scripts/toolchain.ps1
           $tools = Initialize-Toolchain
-          & $tools.CMake -S mtkradio -B build/mtk-power -G Ninja "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" "-DCMAKE_CXX_COMPILER=$($tools.Cl)" -DCMAKE_BUILD_TYPE=Release -DMTK_TXPOWER_DIAGNOSTICS=ON "-DMTK_TXPOWER_RATE_LIMIT_TEST=$env:POWER_LIMIT"
+          & $tools.CMake -S mtkradio -B build/mtk-power -G Ninja "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" "-DCMAKE_CXX_COMPILER=$($tools.Cl)" -DCMAKE_BUILD_TYPE=Release -DMTK_TXPOWER_DIAGNOSTICS=ON -DMTK_TXPOWER_RATE_LIMIT_TEST=OFF "-DMTK_CLC_INIT_TEST=$env:CLC"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $tools.CMake --build build/mtk-power --target nekodrop-radio-mtk mtk_patch_test mtk_awdl_test mtk_txpower_test
+          & $tools.CMake --build build/mtk-power --target nekodrop-radio-mtk mtk_patch_test mtk_awdl_test mtk_txpower_test mtk_clc_test
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$([IO.Path]::GetDirectoryName($tools.CMake))/ctest.exe" --test-dir build/mtk-power --output-on-failure
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          @{ commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; txpowerDiagnostics='ON'; powerLimit=$env:POWER_LIMIT; sha256=(Get-FileHash build/mtk-power/nekodrop-radio-mtk.exe).Hash } | ConvertTo-Json | Set-Content build/mtk-power/provenance.json
+          @{ commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; txpowerDiagnostics='ON'; powerLimit='OFF'; clc=$env:CLC; sha256=(Get-FileHash build/mtk-power/nekodrop-radio-mtk.exe).Hash } | ConvertTo-Json | Set-Content build/mtk-power/provenance.json
       - uses: actions/upload-artifact@v4
         with:
-          name: mt7921-txpower-${{ matrix.power-limit }}
+          name: mt7921-clc-${{ matrix.clc }}
           if-no-files-found: error
           path: |
             build/mtk-power/nekodrop-radio-mtk.exe
