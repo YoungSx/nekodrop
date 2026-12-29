@@ -41,10 +41,6 @@ impl Supervisor {
             return format!("Windows Wi-Fi driver still reports Code 10. Fully power off the PC before retrying; its recovery requirement could not be saved: {error}");
         }
         if code10 {
-            s.config.card_off_bus = true;
-            self.save(&s);
-        }
-        if code10 {
             "Windows Wi-Fi driver still reports Code 10 after restart. Automatic takeover paused. Save your work and fully power off the PC before retrying.".into()
         } else {
             cause
