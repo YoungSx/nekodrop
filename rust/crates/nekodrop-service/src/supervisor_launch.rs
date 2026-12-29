@@ -28,7 +28,7 @@ impl SupervisorInner {
 impl Supervisor {
     pub(super) fn launch(&self, epoch: u64, requested: i32, now: Instant) -> Result<()> {
         self.wait_restore();
-        let (old, traits, generation) = {
+        let (old, traits, generation, native_retry) = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {
                 return Ok(());
@@ -58,7 +58,8 @@ impl Supervisor {
             s.rt.unicast = None;
             s.rt.unhandled_at = None;
             s.rt.unhandled_count = 0;
-            (s.rt.card.clone(), s.traits(), generation)
+            let native_retry = s.rt.native_retry_epoch.take() == Some(epoch);
+            (s.rt.card.clone(), s.traits(), generation, native_retry)
         };
         self.publish();
         let (clean, needs_recovery) = self.stop_radio(traits, generation, epoch);
@@ -90,7 +91,7 @@ impl Supervisor {
         if c.profile.chip == crate::card_catalog::ChipKind::Mt792x || !card::bound_to_our_proxy(&c) {
             self.check_card_off_bus(&c, epoch)?;
         }
-        self.check_power_cycle_required(&c, epoch)?;
+        self.check_power_cycle_required(&c, epoch, native_retry)?;
         let concurrent = {
             let mut s = self.lock();
             if s.rt.epoch != epoch {
