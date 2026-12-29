@@ -15,11 +15,12 @@ public sealed partial class Supervisor
             _profile = CardCatalog.MatchActive(@"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00")!,
         };
 
-        foreach (bool taken in new[] { false, true })
+        foreach (var (taken, verified) in new[] { (false, true), (true, true), (true, false) })
         {
             var s = Create();
             s._wanted = true;
             s._cardTakeAttempted = taken;
+            s._radioCleanupVerified = verified;
             s._launchGate.Wait();
             try
             {
@@ -29,7 +30,7 @@ public sealed partial class Supervisor
                 Check(watch.Elapsed < TimeSpan.FromSeconds(1), "suspend does not wait behind launch");
                 Check(s._suspended && !s._wanted && s._wifiEpoch == 1 && s._launchGen == 1,
                     "launch is cancelled before gate acquisition");
-                Check(s._cfg.CardOffBus == taken, "only a taken card needs a cleanup hold");
+                Check(s._cfg.CardOffBus == !verified, "driver hand-back alone does not need a DMA cleanup hold");
             }
             finally { s._launchGate.Release(); }
         }
@@ -78,6 +79,7 @@ public sealed partial class Supervisor
             s._radio = radio;
             s._awdld = awdl;
             s._cardTakeAttempted = true;
+            s._radioCleanupVerified = false;
             var watch = Stopwatch.StartNew();
             s.OnPowerEvent(IntPtr.Zero, PbtApmSuspend, IntPtr.Zero);
             Check(watch.Elapsed < TimeSpan.FromSeconds(3), "complete suspend has a bounded budget");
@@ -94,6 +96,25 @@ public sealed partial class Supervisor
             foreach (var child in new[] { radio, awdl })
                 if (!child.HasExited) { child.Kill(true); child.WaitForExit(3000); }
         }
+        using var exited = Process.Start(new ProcessStartInfo(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"), "/d /c exit /b 0")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+        })!;
+        exited.WaitForExit(3000);
+        var returning = Create();
+        returning._radio = exited;
+        returning._radioCleanupVerified = false;
+        returning._cardTakeAttempted = true;
+        returning._launchGate.Wait();
+        try
+        {
+            Check(returning.KillDaemons(), "finished radio shutdown is clean before the driver hand-back completes");
+            returning.OnPowerEvent(IntPtr.Zero, PbtApmSuspend, IntPtr.Zero);
+            Check(returning._radioCleanupVerified && !returning._cfg.CardOffBus && !returning._suspendRadioRetained,
+                "sleep during a clean hand-back does not persist a false hardware fault");
+        }
+        finally { returning._launchGate.Release(); }
         return failures;
     }
 }

@@ -191,6 +191,8 @@ struct SupervisorRuntime {
     slow_scans: u32,
     proxy_ready: bool,
     bind_attempted: bool,
+    /// Radio DMA shutdown can finish before the worker returns the driver.
+    radio_cleanup_verified: bool,
     awdl_started: bool,
     vendor_returned: bool,
     he: bool,
@@ -276,6 +278,7 @@ impl SupervisorRuntime {
             slow_scans: 0,
             proxy_ready: false,
             bind_attempted: false,
+            radio_cleanup_verified: true,
             awdl_started: false,
             vendor_returned: false,
             he: false,
@@ -849,9 +852,10 @@ impl Supervisor {
             // Binding is marked under the same lock as cancellation. A launch
             // still preparing firmware cannot take a native card after this.
             let taken = s.rt.proxy_ready || s.rt.bind_attempted;
+            let unverified = !s.rt.radio_cleanup_verified;
             drop(s);
             if taken { self.hw.retain_radio(); }
-            (!taken, taken)
+            (!unverified, unverified)
         };
         {
             let mut s = self.lock();
@@ -956,6 +960,7 @@ impl Supervisor {
             }
             self.save(&s);
         }
+        self.lock().rt.radio_cleanup_verified = clean && !needs_recovery;
         (clean && !needs_recovery, needs_recovery)
     }
 

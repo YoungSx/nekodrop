@@ -39,6 +39,8 @@ public sealed partial class Supervisor
     bool _suspended, _resumeAfterSuspend;
     // Keep the radio and its AWDL pipe client paired until DMA shutdown is proven.
     bool _suspendRadioRetained, _cardTakeAttempted;
+    // Driver hand-back may outlive radio shutdown while holding _launchGate.
+    bool _radioCleanupVerified = true;
     Wlan.Network? _resumeNetwork;
 
     void RegisterPowerNotification()
@@ -192,9 +194,9 @@ public sealed partial class Supervisor
         }
         if (!_launchGate.Wait(0))
         {
-            bool taken;
-            lock (_lock) taken = _cardTakeAttempted || _radio is not null;
-            if (taken) HoldSuspendRecovery();
+            bool unverified;
+            lock (_lock) unverified = !_radioCleanupVerified || _cfg.CardOffBus;
+            if (unverified) HoldSuspendRecovery();
             else lock (_lock) State = RadioState.Off;
             Publish();
             return;

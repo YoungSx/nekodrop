@@ -540,10 +540,9 @@ impl DaemonChild {
                 Err(_) => return false,
             };
             drop(child);
-            if status.success() {
-                self.close_stdin().await;
-                self.drain_readers().await;
-            }
+            // A failed exit can carry the last off-bus/cleanup fault lines too.
+            self.close_stdin().await;
+            self.drain_readers().await;
             status.success()
         }).await.unwrap_or(false);
         // A timeout retains the process and its DMA allocation. Never force-kill
@@ -879,6 +878,38 @@ mod tests {
         drop(stdin_lock);
         assert!(child.try_exit_status().await.unwrap().is_none());
         let _ = child.stop_gracefully(RadioStop::Kill, Duration::ZERO).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn suspend_drains_late_fault_output_after_a_failed_exit() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = lines.clone();
+        let (arrived, waiting) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let held = std::sync::Mutex::new(held);
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        let child = DaemonChild::spawn(cmd,
+            ["/d", "/c", "echo shutdown: DMA stop could not be verified 1>&2 & exit /b 7"],
+            move |line| {
+                if line.contains("DMA stop could not be verified") {
+                    let _ = arrived.send(());
+                    let _ = held.lock().unwrap().recv();
+                }
+                captured.lock().unwrap().push(line);
+            }).unwrap();
+        tokio::task::spawn_blocking(move || waiting.recv_timeout(Duration::from_secs(5)).unwrap())
+            .await.unwrap();
+        assert!(!child.wait().await.unwrap().success());
+        let unblock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = release.send(());
+        });
+        let clean = child.suspend(Duration::from_secs(2)).await;
+        let drained = lines.lock().unwrap().iter().any(|line| line.contains("DMA stop could not be verified"));
+        unblock.join().unwrap();
+        assert!(!clean);
+        assert!(drained, "nonzero exit lost the departing radio's final fault");
     }
 
     #[cfg(windows)]

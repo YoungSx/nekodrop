@@ -369,6 +369,11 @@ impl Supervisor {
             self.save(&s)
         }
         self.log(&format!("starting {} on channel {ch}", launch.exe_name));
+        {
+            let mut s = self.lock();
+            if s.rt.epoch != epoch { return Ok(()); }
+            s.rt.radio_cleanup_verified = false;
+        }
         if let Err(e) = self.hw.radio(launch, gen) {
             if chip_traits(c.profile.chip).restore_driver_on_failed_start {
                 self.lock().rt.hold = true
