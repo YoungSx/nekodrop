@@ -640,13 +640,13 @@ public sealed partial class Supervisor
         }
     }
 
-    bool KillDaemons()
+    bool KillDaemons(bool suspend = false)
     {
         bool clean = true;
         // Keep the AWDL client alive until mtkradio finishes its last MCU
         // command, returns from a scan, and resets the card.
         var mtk = Chip.Traits.FinishScanBeforeStop;
-        if (mtk) WaitForRadioScan(TimeSpan.FromSeconds(15));
+        if (mtk && !suspend) WaitForRadioScan(TimeSpan.FromSeconds(15));
         foreach (var p in mtk ? new[] { _radio, _awdld } : new[] { _awdld, _radio })
         {
             try
@@ -667,12 +667,12 @@ public sealed partial class Supervisor
                     {
                         try
                         {
-                            p.StandardInput.WriteLine("quit");
+                            p.StandardInput.WriteLine(suspend ? "suspend" : "quit");
                             p.StandardInput.Flush();
                             p.StandardInput.Close();
                         }
                         catch (Exception) { }
-                        int timeoutMs = mtk ? 12000 : 6000;
+                        int timeoutMs = suspend ? 1200 : mtk ? 12000 : 6000;
                         if (p.WaitForExit(timeoutMs))
                         {
                             if (stop == RadioStop.QuitCheckExit && p.ExitCode != 0)
@@ -683,6 +683,7 @@ public sealed partial class Supervisor
                             continue;
                         }
                         clean = false;
+                        if (suspend) return false;
                         Say($"WARNING: {_profile.Chip} radio did not exit within {timeoutMs / 1000} s after quit; forcing termination");
                     }
                     // winawdl_radio exits on its own once _awdld drops the pipe client:

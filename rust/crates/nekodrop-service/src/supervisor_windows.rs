@@ -586,6 +586,21 @@ impl HardwareBackend for WindowsHardwareBackend {
         }
         ok
     }
+    fn suspend(&self, _: ChipTraits) -> bool {
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        let clean = children.radio.as_ref().is_none_or(|radio| {
+            block(radio.suspend(Duration::from_millis(1200)))
+        });
+        if clean {
+            children.radio.take();
+            self.awdl_gen.fetch_add(1, Ordering::AcqRel);
+            if let Some(awdl) = children.awdl.take() {
+                let _ = block(awdl.stop_gracefully(runner::RadioStop::Kill, Duration::ZERO));
+            }
+            self.cleanup();
+        }
+        clean
+    }
     fn command(&self, line: &str) {
         if let Some(r) = &self.children.lock().unwrap_or_else(|e| e.into_inner()).radio {
             let _ = block(async {
