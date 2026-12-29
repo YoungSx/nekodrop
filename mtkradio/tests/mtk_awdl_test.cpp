@@ -619,13 +619,18 @@ void test_station_activity_ignores_periodic_unicast() {
 }
 
 void test_transfer_detector() {
-  awdl_follow::TransferDetector d;
+  awdl_follow::TransferDetector d, with_station;
   uint64_t t = 1000000;
   const auto half_second = [&](unsigned frames) {
     d.tick(t);
-    for (unsigned i = 0; i < frames; i++) d.note_frame(t + i * 1000);
+    with_station.tick(t, true);
+    for (unsigned i = 0; i < frames; i++) {
+      d.note_frame(t + i * 1000);
+      with_station.note_frame(t + i * 1000);
+    }
     t += 500000;
     d.tick(t);
+    with_station.tick(t, true);
   };
   for (int i = 0; i < 10; i++) half_second(39);
   assert(!d.active());
@@ -634,10 +639,13 @@ void test_transfer_detector() {
   assert(!d.active());
   half_second(40);
   half_second(40);
-  assert(d.active());
+  assert(d.active() && with_station.active());
   for (int i = 0; i < 14; i++) half_second(0); /* a stall */
-  assert(d.active());
-  for (int i = 0; i < 3; i++) half_second(2); /* discovery cannot prolong the stall */
+  assert(d.active() && with_station.active());
+  for (int i = 0; i < 3; i++) half_second(2);
+  assert(!with_station.active()); /* discovery alone must release the router */
+  assert(d.active()); /* on demand still counts every unicast frame */
+  for (int i = 0; i < 16; i++) half_second(0);
   assert(!d.active());
 }
 

@@ -800,7 +800,7 @@ int main(int argc, char **argv) {
     const uint64_t t = now_us();
     if (scan.background && (scan.next == 0 || scan.home) &&
         ((last_awdl_data_us && t - last_awdl_data_us < 15000000u) || peers.any_fresh(t) ||
-         (follow_phone && last_awdl_rx_us && t - last_awdl_rx_us < 15000000u))) {
+         (follow_phone && station_on_air() && last_awdl_rx_us && t - last_awdl_rx_us < 15000000u))) {
       if (finish_scan()) {
         log_line("scan: yielded to AirDrop traffic");
         log_line("event: scan-interrupted air-drop");
@@ -1038,7 +1038,7 @@ int main(int argc, char **argv) {
   auto schedule = [&]() -> bool {
     sharing = false;
     bool dwelling = false;
-    if (follow_phone) phones.tick(Clock::now(), now_us());
+    if (follow_phone) phones.tick(Clock::now(), now_us(), station_on_air());
     if (scan.active) {
       timeshare = false;
       drain_since_us = 0;
@@ -1096,13 +1096,13 @@ int main(int argc, char **argv) {
       if (!timeshare) set_alt(0);
     }
     if (!dwelling) unheard_since_us = 0; /* the short interval again next time */
-    if ((alt_ch || sharing) && want != dev.channel() && dev.tx_ba_in_flight()) {
+    const bool draining = (alt_ch || sharing) && want != dev.channel() && dev.tx_ba_in_flight();
+    if (draining) {
       const uint64_t t = now_us();
       if (!drain_since_us) drain_since_us = t; /* once per departure, sleep frame included */
       if (t - drain_since_us < kDrainUs) return false;
-    } else {
-      drain_since_us = 0;
     }
+    if (!sharing || !draining) drain_since_us = 0;
     return move_to(want, want > 14 ? want_w : 20u);
   };
 
