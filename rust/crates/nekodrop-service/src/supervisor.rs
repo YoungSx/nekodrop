@@ -152,6 +152,7 @@ pub trait HardwareBackend: Send + Sync {
         generation: u64,
     ) -> Result<()>;
     fn stop(&self, traits: ChipTraits, awdl_only: bool) -> bool;
+    fn suspend(&self, traits: ChipTraits) -> bool { self.stop(traits, false) }
     fn command(&self, line: &str);
     fn alive(&self, radio: bool) -> bool;
     fn output(&self) -> Vec<Output>;
@@ -831,7 +832,7 @@ impl Supervisor {
             (s.traits(), s.rt.generation, s.rt.epoch)
         };
         self.log("Windows is preparing to sleep; stopping the Wi-Fi radio before the device loses power");
-        let (clean, needs_recovery) = self.stop_radio(traits, generation, epoch);
+        let (clean, needs_recovery) = self.stop_radio_inner(traits, generation, epoch, true);
         {
             let mut s = self.lock();
             // No output from the departed process can belong to the next launch.
@@ -908,7 +909,10 @@ impl Supervisor {
     // stop() drains child readers before returning. Inspect the departing generation's
     // final output here, before tick discards it as stale or a vendor bind can run.
     fn stop_radio(&self, traits: ChipTraits, generation: u64, epoch: u64) -> (bool, bool) {
-        let clean = self.hw.stop(traits, false);
+        self.stop_radio_inner(traits, generation, epoch, false)
+    }
+    fn stop_radio_inner(&self, traits: ChipTraits, generation: u64, epoch: u64, suspend: bool) -> (bool, bool) {
+        let clean = if suspend { self.hw.suspend(traits) } else { self.hw.stop(traits, false) };
         let mut needs_recovery = false;
         for output in self.hw.output() {
             if output.generation != generation {

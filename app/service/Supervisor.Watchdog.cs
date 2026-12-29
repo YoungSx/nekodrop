@@ -142,7 +142,7 @@ public sealed partial class Supervisor
         try
         {
             Say("Windows is preparing to sleep; stopping the Wi-Fi radio before the device loses power");
-            var clean = KillDaemons();
+            var clean = KillDaemons(suspend: true);
             lock (_lock)
             {
                 if (!clean)

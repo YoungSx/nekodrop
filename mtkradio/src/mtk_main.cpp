@@ -66,7 +66,8 @@ using Clock = std::chrono::steady_clock;
 
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_quit_requested{false};
-bool stopping() { return g_stop.load(); }
+std::atomic<bool> g_suspend_requested{false};
+bool stopping() { return g_stop.load() || g_suspend_requested.load(); }
 
 BOOL WINAPI on_console(DWORD) {
   g_quit_requested = true;
@@ -539,6 +540,11 @@ int main(int argc, char **argv) {
   std::thread([&push_cmd] {
     char line[128];
     while (!stopping() && std::fgets(line, sizeof(line), stdin)) {
+      if (std::strcmp(line, "suspend\n") == 0 || std::strcmp(line, "suspend\r\n") == 0) {
+        g_suspend_requested = true;
+        g_quit_requested = true;
+        break;
+      }
       if (std::strncmp(line, "quit", 4) == 0) {
         g_quit_requested = true;
         break;
@@ -1936,14 +1942,15 @@ int main(int argc, char **argv) {
     }
   }
 
-  // Finish a scan or an unsuccessful channel move at a command boundary.
-  // MCU waits still run here, even though the service has sent quit.
-  const bool channel_restored = scan.active ? finish_scan() : !move_failed || restore_awdl_channel();
+  // Ordinary quits finish a scan or failed channel move at a command boundary.
+  // Suspend must stop DMA before Windows removes power and skips MCU recovery.
+  const bool suspend = g_suspend_requested.load();
+  const bool channel_restored = suspend || (scan.active ? finish_scan() : !move_failed || restore_awdl_channel());
   g_stop = true;
   /* Halt WFDMA and reset WFSYS immediately on shutdown (before joining worker
    * threads) so DMA is guaranteed idle well before process exit frees AWE pages (#72). */
-  log_line("closing MTK radio (WFSYS reset)");
-  const bool reset = dev.close();
+  log_line(suspend ? "suspending MTK radio (DMA stop only)" : "closing MTK radio (WFSYS reset)");
+  const bool reset = dev.close(suspend);
   if (reader.joinable()) reader.join();
   if (tap_thread.joinable()) tap_thread.join();
   if (timer.joinable()) timer.join();

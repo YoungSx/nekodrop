@@ -524,6 +524,30 @@ impl DaemonChild {
         }
     }
 
+    /// Requests DMA-only suspend with a bounded wait and no forced termination.
+    pub async fn suspend(&self, timeout: Duration) -> bool {
+        let mut child = self.child.lock().await;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                drop(child);
+                self.drain_readers().await;
+                return status.success();
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        let _ = self.send_stdin_line("suspend").await;
+        let clean = matches!(tokio::time::timeout(timeout, child.wait()).await, Ok(Ok(status)) if status.success());
+        drop(child);
+        if clean {
+            self.close_stdin().await;
+            self.drain_readers().await;
+        }
+        // A timeout retains the process and its DMA allocation. Never force-kill
+        // a radio during the bounded Windows suspend notification.
+        clean
+    }
+
     /// Stops the child according to `stop_mode` with a graceful `timeout` before falling back to kill.
     pub async fn stop_gracefully(&self, stop_mode: RadioStop, timeout: Duration) -> StopOutcome {
         let mut child = self.child.lock().await;
@@ -819,6 +843,22 @@ mod tests {
         assert!(!outcome.clean);
         assert_eq!(outcome.exit_code, Some(7));
         assert!(!outcome.forced_kill);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn suspend_uses_its_own_command_and_retains_a_timed_out_process() {
+        let dir = test_tempdir("daemon-suspend-");
+        let script = dir.path().join("suspend.cmd");
+        std::fs::write(&script, "@echo off\r\nset /p line=\r\nif \"%line%\"==\"suspend\" exit /b 0\r\nexit /b 2\r\n").unwrap();
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        let child = DaemonChild::spawn(cmd, ["/d", "/c", script.to_str().unwrap()], |_| {}).unwrap();
+        assert!(child.suspend(Duration::from_secs(5)).await);
+        let ping = Path::new(r"C:\Windows\System32\PING.EXE");
+        let stuck = DaemonChild::spawn(ping, ["-n", "30", "127.0.0.1"], |_| {}).unwrap();
+        assert!(!stuck.suspend(Duration::from_millis(100)).await);
+        assert!(stuck.try_exit_status().await.unwrap().is_none());
+        let _ = stuck.stop_gracefully(RadioStop::Kill, Duration::ZERO).await;
     }
 
     #[cfg(windows)]

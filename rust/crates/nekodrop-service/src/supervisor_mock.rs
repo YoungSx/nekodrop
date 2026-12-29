@@ -366,6 +366,10 @@ impl HardwareBackend for MockHardwareBackend {
         m.awdl = false;
         clean
     }
+    fn suspend(&self, traits: ChipTraits) -> bool {
+        self.record("suspend-radio");
+        self.stop(traits, false)
+    }
     fn command(&self, line: &str) {
         self.record(line)
     }
@@ -1673,7 +1677,7 @@ fn mtk_suspend_stops_dma_before_sleep_and_restores_before_launch() {
     assert_eq!(s.snapshot()["radio"], "off");
     assert!(!h.state().radio);
     assert!(h.state().proxy);
-    h.ordered(&["kill"]);
+    h.ordered(&["suspend-radio", "kill"]);
     let ops = h.state().ops.clone();
     assert!(!ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart" | "proxy")));
     s.suspend();
