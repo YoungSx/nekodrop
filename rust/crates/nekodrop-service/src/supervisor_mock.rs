@@ -1762,8 +1762,13 @@ fn sleep_recovers_off_bus_holds_only_for_other_backends() {
         state.rt.wanted = false;
         state.rt.hold = true;
         state.config.card_off_bus = true;
-        assert_eq!(state.wake_up(t + sec(50)), chip == ChipKind::Mt7925);
-        assert_eq!(state.rt.pending, if chip == ChipKind::Mt7925 { Some(Work::Return) } else { None });
+        let epoch = state.rt.epoch;
+        drop(state);
+        h.state().ops.clear();
+        s.woke(t + sec(50));
+        s.tick(t + sec(51));
+        assert_eq!(s.lock().rt.epoch > epoch, chip == ChipKind::Mt7925);
+        assert_eq!(h.state().ops.iter().any(|op| op == "kill"), chip == ChipKind::Mt7925);
     }
 }
 
