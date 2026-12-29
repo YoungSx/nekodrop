@@ -252,6 +252,7 @@ public sealed partial class Supervisor
                 _runningJoinOrigin = ReferenceEquals(stationNet, _net) ? _joinOrigin : JoinOrigin.Inherited;
                 _runningUserChose = _userChose;
                 radio = _radio = Spawn(launch.ExePath ?? Path.Combine(_root, "radio", launch.ExeName), launch.Args, line => OnRadioLine(line, gen));
+                _radioCleanupVerified = false;
                 if (channel == requestedChannel) commitChannelMove?.Invoke();
             }
             lock (_lock)
@@ -657,7 +658,6 @@ public sealed partial class Supervisor
                 // A later Stop/Launch must never escalate a suspend timeout to Kill.
                 // The AWDL client stays with the radio so its pipe remains valid.
                 if (_radio is { HasExited: false }) return false;
-                if (_radio is not null && _radio.ExitCode != 0) return false;
                 _suspendRadioRetained = false;
             }
         bool clean = true;
@@ -739,7 +739,11 @@ public sealed partial class Supervisor
         }
         // Not disposed: the watchdog reads HasExited on its own snapshot of these,
         // which throws on a disposed Process and would end the watchdog for good.
-        lock (_lock) _awdld = _radio = null;
+        lock (_lock)
+        {
+            _radioCleanupVerified = clean;
+            _awdld = _radio = null;
+        }
         return clean;
     }
 

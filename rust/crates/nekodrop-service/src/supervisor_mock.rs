@@ -1806,11 +1806,29 @@ fn suspend_during_firmware_or_bind_prevents_late_radio_launch() {
         s.boot();
         s.tick(t);
         assert!(s.lock().rt.suspended);
-        assert_eq!(s.lock().config.card_off_bus, binding);
+        assert!(!s.lock().config.card_off_bus, "binding alone does not create a DMA allocation");
         assert_eq!(h.state().proxy, binding);
         assert!(!h.state().radio);
         assert!(!h.state().ops.iter().any(|op| op == "radio"));
     }
+}
+
+#[cfg_attr(test, test)]
+fn sleep_during_clean_driver_handback_does_not_hold_dma_recovery() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    boot(&s, &h, t);
+    let traits = s.lock().traits();
+    let generation = s.lock().rt.generation;
+    let epoch = s.lock().rt.epoch;
+    assert_eq!(s.stop_radio(traits, generation, epoch), (true, false));
+    // The worker still owns the driver return, but no live DMA allocation remains.
+    let gate = s.worker.lock().unwrap();
+    s.suspend();
+    assert!(s.lock().rt.radio_cleanup_verified);
+    assert!(!s.lock().config.card_off_bus);
+    assert!(s.lock().rt.suspended);
+    assert!(!h.state().radio);
+    drop(gate);
 }
 
 #[cfg_attr(test, test)]
@@ -3591,6 +3609,7 @@ pub fn selftest() {
     sleep_recovers_off_bus_holds_only_for_other_backends();
     suspend_cancels_launch_before_waiting_for_the_worker();
     suspend_during_firmware_or_bind_prevents_late_radio_launch();
+    sleep_during_clean_driver_handback_does_not_hold_dma_recovery();
     mediatek_default_5ghz_and_auto_wifi_failure_stop();
     mt7925_skips_auto_scans_without_auto_connect_networks();
     mt7925_background_scan_uses_scan_bg_and_backs_off_after_airdrop_yield();
