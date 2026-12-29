@@ -329,10 +329,17 @@ private:
   uint64_t _since_us = 0;
 };
 
-/* How often the card stays on AWDL's channel for a whole sequence beside a station, to find
- * iPhones it does not follow: every 5 s for the first 30 s without one, then every 15 s, and
- * every 30 s while it follows one. Each stay keeps Wi-Fi waiting for 1.2 s. */
-constexpr uint64_t kDwellUs = 1200000;
+/* Search for phones outside the normal idle plan. The service checks the gateway every
+ * 15 s with a 1 s timeout. A continuous 1.2 s visit can hide every check indefinitely.
+ * Cover complementary groups of four entries on two passes. Each pass spans a full
+ * nominal sequence (16 x 64 TU) plus the entries split by its start and end. */
+constexpr uint64_t kDiscoveryPassUs = 1200000;
+inline bool discovery_on_router(uint64_t elapsed_us, unsigned entry, bool planned) {
+  if (elapsed_us >= 2 * kDiscoveryPassUs) return planned;
+  const bool second_pass = elapsed_us >= kDiscoveryPassUs;
+  return ((entry & 4u) != 0) != second_pass;
+}
+
 inline uint64_t dwell_every_us(bool heard, uint64_t unheard_for_us) {
   if (heard) return 30000000;
   return unheard_for_us < 30000000 ? 5000000 : 15000000;
