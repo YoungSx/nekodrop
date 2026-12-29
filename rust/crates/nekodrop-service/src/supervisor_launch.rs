@@ -271,10 +271,20 @@ impl Supervisor {
             self.log(&format!("firmware check failed: {e}"));
             return Err(e);
         }
-        if !(self.lock().rt.proxy_ready || (c.started && card::taken_by_our_proxy(&c))) {
+        let bind = {
+            let mut s = self.lock();
+            if s.rt.epoch != epoch {
+                return Ok(());
+            }
+            let bind = !(s.rt.proxy_ready || (c.started && card::taken_by_our_proxy(&c)));
+            if bind {
+                s.rt.bind_attempted = true;
+            }
+            bind
+        };
+        if bind {
             let inf = c.inf_path.rsplit(['\\', '/']).next().unwrap_or_default();
             self.log(&format!("taking the card from {inf}"));
-            self.lock().rt.bind_attempted = true;
             if let Err(e) = self.hw.bind_proxy(&c) {
                 self.log(&format!("taking the card failed: {e}"));
                 let mut s = self.lock();

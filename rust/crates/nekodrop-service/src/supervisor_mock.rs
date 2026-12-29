@@ -38,6 +38,8 @@ struct Sim {
     saved_config: Option<ServiceConfig>,
     persist_error: bool,
     on_find: Option<Box<dyn FnOnce() + Send>>,
+    on_firmware: Option<Box<dyn FnOnce() + Send>>,
+    on_bind: Option<Box<dyn FnOnce() + Send>>,
     instance_id: Option<String>,
     native_inf: Option<String>,
     manual_instances: HashMap<String, String>,
@@ -235,6 +237,8 @@ impl HardwareBackend for MockHardwareBackend {
     }
     fn bind_proxy(&self, _: &CardInfo) -> Result<()> {
         self.record("proxy");
+        let on_bind = self.state().on_bind.take();
+        if let Some(on_bind) = on_bind { on_bind(); }
         let mut m = self.state();
         if m.proxy_bind_pending {
             return Err("driver bind pending".into());
@@ -244,6 +248,11 @@ impl HardwareBackend for MockHardwareBackend {
             return Err("proxy failed".into());
         }
         m.proxy = true;
+        Ok(())
+    }
+    fn ensure_firmware(&self, _: &CardInfo) -> Result<()> {
+        let on_firmware = self.state().on_firmware.take();
+        if let Some(on_firmware) = on_firmware { on_firmware(); }
         Ok(())
     }
     fn bind_vendor(&self, _: &CardInfo, _: &str) -> Result<()> {
@@ -1742,6 +1751,61 @@ fn suspend_respects_pause_and_keeps_other_radio_backends_unchanged() {
     assert!(!s.lock().rt.suspended);
     assert!(h.state().radio);
     assert_eq!(h.state().ops, before);
+}
+
+#[cfg_attr(test, test)]
+fn sleep_recovers_off_bus_holds_only_for_other_backends() {
+    for chip in [ChipKind::Mt792x, ChipKind::Mt7925] {
+        let (s, h, t) = setup(ServiceConfig::default(), chip);
+        boot(&s, &h, t);
+        let mut state = s.lock();
+        state.rt.wanted = false;
+        state.rt.hold = true;
+        state.config.card_off_bus = true;
+        assert_eq!(state.wake_up(t + sec(50)), chip == ChipKind::Mt7925);
+        assert_eq!(state.rt.pending, if chip == ChipKind::Mt7925 { Some(Work::Return) } else { None });
+    }
+}
+
+#[cfg_attr(test, test)]
+fn suspend_cancels_launch_before_waiting_for_the_worker() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    boot(&s, &h, t);
+    let s = Arc::new(s);
+    let gate = s.worker.lock().unwrap();
+    let epoch = s.lock().rt.epoch;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pending = s.clone();
+    let callback = std::thread::spawn(move || { pending.suspend(); tx.send(()).unwrap(); });
+    let returned = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    drop(gate);
+    callback.join().unwrap();
+    assert!(returned, "power callback waited behind the worker");
+    assert!(s.lock().rt.epoch > epoch);
+    assert!(s.lock().config.card_off_bus);
+    assert!(h.state().radio, "unverified DMA process must be retained");
+    s.woke(t + sec(50));
+    s.tick(t + sec(51));
+    assert_eq!(s.snapshot()["radio"], "error");
+}
+
+#[cfg_attr(test, test)]
+fn suspend_during_firmware_or_bind_prevents_late_radio_launch() {
+    for binding in [false, true] {
+        let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+        let s = Arc::new(s);
+        let pending = s.clone();
+        let on_cancel: Box<dyn FnOnce() + Send> = Box::new(move || pending.suspend());
+        if binding { h.state().on_bind = Some(on_cancel); }
+        else { h.state().on_firmware = Some(on_cancel); }
+        s.boot();
+        s.tick(t);
+        assert!(s.lock().rt.suspended);
+        assert_eq!(s.lock().config.card_off_bus, binding);
+        assert_eq!(h.state().proxy, binding);
+        assert!(!h.state().radio);
+        assert!(!h.state().ops.iter().any(|op| op == "radio"));
+    }
 }
 
 #[cfg_attr(test, test)]
@@ -3519,6 +3583,9 @@ pub fn selftest() {
     mtk_suspend_stops_dma_before_sleep_and_restores_before_launch();
     failed_suspend_cleanup_survives_ready_wake_and_service_restart();
     suspend_respects_pause_and_keeps_other_radio_backends_unchanged();
+    sleep_recovers_off_bus_holds_only_for_other_backends();
+    suspend_cancels_launch_before_waiting_for_the_worker();
+    suspend_during_firmware_or_bind_prevents_late_radio_launch();
     mediatek_default_5ghz_and_auto_wifi_failure_stop();
     mt7925_skips_auto_scans_without_auto_connect_networks();
     mt7925_background_scan_uses_scan_bg_and_backs_off_after_airdrop_yield();

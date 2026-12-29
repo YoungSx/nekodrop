@@ -220,7 +220,7 @@ public sealed partial class Supervisor
             // Stop may have run meanwhile: never take the card or start a radio for it (Codex review #10).
             if (!_wanted || gen != Volatile.Read(ref _launchGen)) return false;
             lock (_lock) _vendorDriverReturned = false;
-            TakeCard();
+            TakeCard(epoch);
             if (!_wanted || gen != Volatile.Read(ref _launchGen)) return false;
             if (EffectiveMode() == NetMode.Concurrent) EnsureTapMac();
             if (ReleaseStationTap(keep: stationTapId) is { Length: > 0 } tapError)
@@ -497,7 +497,7 @@ public sealed partial class Supervisor
     }
     static bool? _awdldTakesHighThroughput;
 
-    void TakeCard()
+    void TakeCard(int epoch)
     {
         var card = Card.Find();
         // A power cycle while taken leaves a Realtek USB adapter in driver-CD mode
@@ -512,7 +512,11 @@ public sealed partial class Supervisor
         _cardLabel = $"{card.Profile.VendorName} {card.Profile.FamilyName}";
         _caps = card.Profile.Capabilities;
         if (card.Profile.Bus == CardCatalog.UsbBus && string.IsNullOrEmpty(card.Profile.ProxyInfName)) return;
-        if (card.Started && Card.TakenByOurProxy(card)) return;
+        if (card.Started && Card.TakenByOurProxy(card))
+        {
+            lock (_lock) _cardTakeAttempted = true;
+            return;
+        }
         // Only the vendor's INF is the one to give the card back to, never the proxy's (issue #12).
         // Not checked against the vendor's provider names: OEM repackages of
         // Intel's driver carry other names, and refusing them would leave the
@@ -546,6 +550,11 @@ public sealed partial class Supervisor
             }
         }
         var inf = Path.Combine(_root, "driver", card.Profile.ProxyInfName);
+        lock (_lock)
+        {
+            if (!_wanted || _suspended || epoch != _wifiEpoch) return;
+            _cardTakeAttempted = true;
+        }
         Say($"taking the card from {Path.GetFileName(card.InfPath)}");
         try { Card.Bind(card.HardwareId, inf); }
         catch (CardBindException e)
@@ -553,7 +562,7 @@ public sealed partial class Supervisor
             // A failed bind can leave the card with no driver at all, and so
             // Windows without Wi-Fi (issue #3): give it straight back.
             Say("taking the card failed: " + e.Message);
-            EnsureVendorDriver();
+            if (epoch == Volatile.Read(ref _wifiEpoch)) EnsureVendorDriver();
             throw;
         }
         // The proxy's device interface appears once the UMDF host has started.
@@ -642,6 +651,15 @@ public sealed partial class Supervisor
 
     bool KillDaemons(bool suspend = false)
     {
+        lock (_lock)
+            if (_suspendRadioRetained)
+            {
+                // A later Stop/Launch must never escalate a suspend timeout to Kill.
+                // The AWDL client stays with the radio so its pipe remains valid.
+                if (_radio is { HasExited: false }) return false;
+                if (_radio is not null && _radio.ExitCode != 0) return false;
+                _suspendRadioRetained = false;
+            }
         bool clean = true;
         // Keep the AWDL client alive until mtkradio finishes its last MCU
         // command, returns from a scan, and resets the card.
@@ -663,16 +681,27 @@ public sealed partial class Supervisor
                     // RTL8922AE also needs its orderly HAXI/DMA and firmware power-down
                     // before handing the card back to the Windows driver.
                     var stop = Chip.Traits.Stop;
+                    if (suspend && ReferenceEquals(p, _radio))
+                    {
+                        // Pipe writes and process exit share the callback budget.
+                        var shutdown = Task.Run(() => SuspendProcess(p));
+                        if (!shutdown.Wait(1200) || !shutdown.GetAwaiter().GetResult())
+                        {
+                            lock (_lock) _suspendRadioRetained = true;
+                            return false;
+                        }
+                        continue;
+                    }
                     if (ReferenceEquals(p, _radio) && stop is RadioStop.Quit or RadioStop.QuitCheckExit)
                     {
                         try
                         {
-                            p.StandardInput.WriteLine(suspend ? "suspend" : "quit");
+                            p.StandardInput.WriteLine("quit");
                             p.StandardInput.Flush();
                             p.StandardInput.Close();
                         }
                         catch (Exception) { }
-                        int timeoutMs = suspend ? 1200 : mtk ? 12000 : 6000;
+                        int timeoutMs = mtk ? 12000 : 6000;
                         if (p.WaitForExit(timeoutMs))
                         {
                             if (stop == RadioStop.QuitCheckExit && p.ExitCode != 0)
@@ -683,7 +712,6 @@ public sealed partial class Supervisor
                             continue;
                         }
                         clean = false;
-                        if (suspend) return false;
                         Say($"WARNING: {_profile.Chip} radio did not exit within {timeoutMs / 1000} s after quit; forcing termination");
                     }
                     // winawdl_radio exits on its own once _awdld drops the pipe client:
@@ -713,5 +741,17 @@ public sealed partial class Supervisor
         // which throws on a disposed Process and would end the watchdog for good.
         lock (_lock) _awdld = _radio = null;
         return clean;
+    }
+
+    static async Task<bool> SuspendProcess(Process radio)
+    {
+        try
+        {
+            await radio.StandardInput.WriteLineAsync("suspend");
+            await radio.StandardInput.FlushAsync();
+            await radio.WaitForExitAsync();
+            return radio.ExitCode == 0;
+        }
+        catch (Exception) { return false; }
     }
 }

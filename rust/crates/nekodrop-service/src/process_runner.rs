@@ -526,23 +526,26 @@ impl DaemonChild {
 
     /// Requests DMA-only suspend with a bounded wait and no forced termination.
     pub async fn suspend(&self, timeout: Duration) -> bool {
-        let mut child = self.child.lock().await;
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                drop(child);
+        let clean = tokio::time::timeout(timeout, async {
+            let mut child = self.child.lock().await;
+            let status = match child.try_wait() {
+                Ok(Some(status)) => status,
+                Ok(None) => {
+                    let _ = self.send_stdin_line("suspend").await;
+                    match child.wait().await {
+                        Ok(status) => status,
+                        Err(_) => return false,
+                    }
+                }
+                Err(_) => return false,
+            };
+            drop(child);
+            if status.success() {
+                self.close_stdin().await;
                 self.drain_readers().await;
-                return status.success();
             }
-            Ok(None) => {}
-            Err(_) => return false,
-        }
-        let _ = self.send_stdin_line("suspend").await;
-        let clean = matches!(tokio::time::timeout(timeout, child.wait()).await, Ok(Ok(status)) if status.success());
-        drop(child);
-        if clean {
-            self.close_stdin().await;
-            self.drain_readers().await;
-        }
+            status.success()
+        }).await.unwrap_or(false);
         // A timeout retains the process and its DMA allocation. Never force-kill
         // a radio during the bounded Windows suspend notification.
         clean
@@ -859,6 +862,23 @@ mod tests {
         assert!(!stuck.suspend(Duration::from_millis(100)).await);
         assert!(stuck.try_exit_status().await.unwrap().is_none());
         let _ = stuck.stop_gracefully(RadioStop::Kill, Duration::ZERO).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn suspend_budget_includes_child_and_stdin_lock_contention() {
+        let ping = Path::new(r"C:\Windows\System32\PING.EXE");
+        let child = DaemonChild::spawn(ping, ["-n", "30", "127.0.0.1"], |_| {}).unwrap();
+        let child_lock = child.child.lock().await;
+        assert!(!tokio::time::timeout(Duration::from_secs(2), child.suspend(Duration::from_millis(100)))
+            .await.expect("child lock exceeded suspend budget"));
+        drop(child_lock);
+        let stdin_lock = child.stdin.lock().await;
+        assert!(!tokio::time::timeout(Duration::from_secs(2), child.suspend(Duration::from_millis(100)))
+            .await.expect("stdin lock exceeded suspend budget"));
+        drop(stdin_lock);
+        assert!(child.try_exit_status().await.unwrap().is_none());
+        let _ = child.stop_gracefully(RadioStop::Kill, Duration::ZERO).await;
     }
 
     #[cfg(windows)]

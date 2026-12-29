@@ -79,6 +79,7 @@ pub struct WindowsHardwareBackend {
     scanning: Arc<AtomicBool>,
     awdl_gen: Arc<AtomicU64>,
     initialized: AtomicBool,
+    suspend_retained: AtomicBool,
 }
 fn block<T>(f: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Handle::current().block_on(f)
@@ -101,6 +102,7 @@ impl WindowsHardwareBackend {
             scanning: Default::default(),
             awdl_gen: Default::default(),
             initialized: AtomicBool::new(false),
+            suspend_retained: AtomicBool::new(false),
         }
     }
     fn spawn(
@@ -556,6 +558,13 @@ impl HardwareBackend for WindowsHardwareBackend {
     fn stop(&self, t: ChipTraits, only: bool) -> bool {
         self.awdl_gen.fetch_add(1, Ordering::AcqRel);
         let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        if self.suspend_retained.load(Ordering::Acquire) {
+            let exited_clean = children.radio.as_ref().is_some_and(|radio| {
+                matches!(block(radio.try_exit_status()), Ok(Some(status)) if status.success())
+            });
+            if !exited_clean { return false; }
+            self.suspend_retained.store(false, Ordering::Release);
+        }
         let awdl = children.awdl.take();
         let radio = if only { None } else { children.radio.take() };
         drop(children);
@@ -587,11 +596,17 @@ impl HardwareBackend for WindowsHardwareBackend {
         ok
     }
     fn suspend(&self, _: ChipTraits) -> bool {
-        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        if self.suspend_retained.swap(true, Ordering::AcqRel) { return false; }
+        let mut children = match self.children.try_lock() {
+            Ok(children) => children,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
         let clean = children.radio.as_ref().is_none_or(|radio| {
             block(radio.suspend(Duration::from_millis(1200)))
         });
         if clean {
+            self.suspend_retained.store(false, Ordering::Release);
             children.radio.take();
             self.awdl_gen.fetch_add(1, Ordering::AcqRel);
             if let Some(awdl) = children.awdl.take() {
@@ -601,7 +616,11 @@ impl HardwareBackend for WindowsHardwareBackend {
         }
         clean
     }
+    fn retain_radio(&self) {
+        self.suspend_retained.store(true, Ordering::Release);
+    }
     fn command(&self, line: &str) {
+        if self.suspend_retained.load(Ordering::Acquire) { return; }
         if let Some(r) = &self.children.lock().unwrap_or_else(|e| e.into_inner()).radio {
             let _ = block(async {
                 tokio::time::timeout(Duration::from_secs(2), r.send_stdin_line(line)).await
@@ -628,6 +647,30 @@ impl HardwareBackend for WindowsHardwareBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_suspend_retains_radio_and_awdl_across_both_stop_paths() {
+        tokio::task::spawn_blocking(|| {
+            let backend = WindowsHardwareBackend::new(std::env::temp_dir(), Vec::new());
+            let ping = Path::new(r"C:\Windows\System32\PING.EXE");
+            {
+                let mut children = backend.children.lock().unwrap();
+                children.radio = Some(DaemonChild::spawn(ping, ["-n", "30", "127.0.0.1"], |_| {}).unwrap());
+                children.awdl = Some(DaemonChild::spawn(ping, ["-n", "30", "127.0.0.1"], |_| {}).unwrap());
+            }
+            let traits = chip_traits(crate::card_catalog::ChipKind::Mt792x);
+            assert!(!backend.suspend(traits));
+            assert!(!backend.stop(traits, false));
+            assert!(!backend.stop(traits, true));
+            assert!(backend.alive(true) && backend.alive(false));
+            // Explicit teardown of our dummy children, never a real radio.
+            let mut children = backend.children.lock().unwrap();
+            for child in [children.radio.take(), children.awdl.take()].into_iter().flatten() {
+                let _ = block(child.stop_gracefully(runner::RadioStop::Kill, Duration::ZERO));
+            }
+        }).await.unwrap();
+    }
 
     fn probe_command(script: &str) -> std::process::Command {
         let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())

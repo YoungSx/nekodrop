@@ -20,7 +20,21 @@ public sealed partial class Supervisor : IDisposable
 
     readonly string _root = AppContext.BaseDirectory;
     readonly object _lock = new();
-    readonly ServiceConfig _cfg = ServiceConfig.Load();
+    readonly ServiceConfig _cfg;
+    readonly Action<ServiceConfig> _persist;
+    readonly Action<string> _logSink;
+
+    public Supervisor() : this(ServiceConfig.Load(), KnownNetworks.Load(), config => config.Save(), ServiceLogger.Enqueue) { }
+
+    internal Supervisor(ServiceConfig config, KnownNetworks known, Action<ServiceConfig> persist, Action<string> log)
+    {
+        _cfg = config;
+        _known = known;
+        _persist = persist;
+        _logSink = log;
+    }
+
+    void SaveConfig() => _persist(_cfg);
     /// <summary>The card being driven, for the settings ("Intel AX200"), "" when none was found.</summary>
     string _cardLabel = "";
     Process? _radio, _awdld;
@@ -29,7 +43,7 @@ public sealed partial class Supervisor : IDisposable
     Wlan.Network? _net;
     string _wifi = "";
     /* Wi-Fi management (the list, connect, forget, auto-connect) */
-    readonly KnownNetworks _known = KnownNetworks.Load();
+    readonly KnownNetworks _known;
     List<WifiSelection.AccessPoint> _scan = [], _scanPending = [];
     bool _scanBusy, _wantBootScan, _channelOpen;
     /// <summary>The running radio process is in the middle of a Wi-Fi scan (its own scan-started /
@@ -316,11 +330,12 @@ public sealed partial class Supervisor : IDisposable
     internal static bool CanSkipModeStop(bool wanted, bool stopPending, bool vendorReturned, RadioState state, bool daemonsStopped) =>
         !wanted && (stopPending || (vendorReturned && state == RadioState.Off && daemonsStopped));
 
-    void Stop(string why, bool giveBack, bool background, bool resetCard = false)
+    void Stop(string why, bool giveBack, bool background, bool resetCard = false, int expectedEpoch = -1)
     {
         int epoch;
         lock (_lock)
         {
+            if (expectedEpoch >= 0 && (expectedEpoch != _wifiEpoch || _suspended)) return;
             if (background)
             {
                 if (_cts.IsCancellationRequested) return;
@@ -379,6 +394,12 @@ public sealed partial class Supervisor : IDisposable
             if (epoch != Volatile.Read(ref _wifiEpoch)) return;
             var sw = Stopwatch.StartNew();
             bool cleanRadio = KillDaemons();
+            lock (_lock)
+                if (_suspendRadioRetained || (Chip.Traits.QuiesceBeforeSuspend && _cfg.CardOffBus))
+                {
+                    State = RadioState.Error;
+                    return;
+                }
             bool restored = true;
             Say($"timing: radio stopped in {sw.ElapsedMilliseconds} ms (clean={cleanRadio})");
             if (giveBack && epoch == Volatile.Read(ref _wifiEpoch))
