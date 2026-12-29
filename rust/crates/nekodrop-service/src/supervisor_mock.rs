@@ -1867,7 +1867,7 @@ fn failed_vendor_start_never_claims_handback_or_reclaims_on_passive_wake() {
             assert!(st.detail.contains("Code 10"));
             assert!(st.rt.hold && st.rt.retry_at.is_none());
             assert!(!st.config.power_cycle_required.is_empty());
-            assert!(!h.state().saved_power_cycle.is_empty());
+            assert!(!h.state().saved_config.as_ref().unwrap().power_cycle_required.is_empty());
             assert!(!st.rt.vendor_returned);
             assert!(!wake_can_start(false, st.rt.hold, false, false, false));
             assert!(wake_can_start(true, st.rt.hold, false, false, false));
