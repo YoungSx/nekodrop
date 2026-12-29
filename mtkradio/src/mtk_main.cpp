@@ -623,9 +623,7 @@ int main(int argc, char **argv) {
   awdl_follow::RouterStay router_stay;
   uint64_t yield_said_us = 0;
 
-  /* While AirDrop is idle, the card stays on AWDL's channel for one whole sequence every few
-   * seconds until an iPhone is heard, and now and then after that: the plan's own AWDL entries
-   * can fall outside those of a phone it does not follow. */
+  /* Periodic discovery also covers entries missed by the idle plan. */
   uint64_t dwell_us = 0, unheard_since_us = 0, last_awdl_rx_us = 0;
   bool dwell_said = false, plan_moving = false, plan_following = false;
   unsigned move_fail_logged = 0;
@@ -1071,16 +1069,17 @@ int main(int argc, char **argv) {
         timeshare = true;
         const uint64_t t = now_us();
         update_plan(t, s);
-        bool to_router = away[aw_clock.entry(t + 2000)] != 0;
+        const unsigned entry = aw_clock.entry(t + 2000);
+        bool to_router = away[entry] != 0;
         if (follow_phone && !sharing) {
           dwelling = true;
           const bool heard = phones.followed(Clock::now()) != nullptr;
           if (heard) unheard_since_us = 0;
           else if (!unheard_since_us) unheard_since_us = t;
           if (t - dwell_us >= awdl_follow::dwell_every_us(heard, t - unheard_since_us)) dwell_us = t;
-          if (t - dwell_us < awdl_follow::kDwellUs) to_router = false;
+          if (dwell_us) to_router = awdl_follow::discovery_on_router(t - dwell_us, entry, to_router);
           if (!heard && !dwell_said) {
-            log_fmt("timeshare: no iPhone heard; staying on channel %u for 1.2 s every 5 s, after "
+            log_fmt("timeshare: no iPhone heard; interleaving discovery on channel %u every 5 s, after "
                     "30 s every 15 s",
                     awdl_channel);
           }

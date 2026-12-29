@@ -754,8 +754,36 @@ void test_dwell_on_awdl_channel_less_often() {
   assert(dwell_every_us(false, 0) == 5000000 && dwell_every_us(false, 29000000) == 5000000);
   assert(dwell_every_us(false, 30000000) == 15000000);
   assert(dwell_every_us(true, 0) == 30000000);
-  /* Wi-Fi keeps at least 90 % of its time once no iPhone was heard for 30 s. */
-  assert(awdl_follow::kDwellUs * 10 <= dwell_every_us(false, 60000000));
+  assert(2 * awdl_follow::kDiscoveryPassUs < dwell_every_us(false, 0));
+}
+
+void test_discovery_covers_phone_without_starving_gateway() {
+  using awdl_follow::discovery_on_router;
+  using awdl_follow::kDiscoveryPassUs;
+  constexpr uint64_t entry_us = 64 * 1024;
+  for (unsigned entry = 0; entry < 16; ++entry) {
+    const bool first = discovery_on_router(kDiscoveryPassUs - 1, entry, true);
+    assert(first != discovery_on_router(kDiscoveryPassUs, entry, true));
+    for (bool planned : {false, true})
+      assert(discovery_on_router(2 * kDiscoveryPassUs, entry, planned) == planned);
+  }
+  // Include both edges of discovery and vary its phase against the AWDL clock.
+  // Reserve at least 50 ms for a router visit, including the two channel moves.
+  for (uint64_t phase = 0; phase < 16 * entry_us; phase += entry_us / 4) {
+    uint64_t last_visit = 0, on_router = 0;
+    unsigned heard = 0;
+    constexpr uint64_t start = 1000000;
+    for (uint64_t t = 0; t < start + 2 * kDiscoveryPassUs + 1000000; t += 1000) {
+      const unsigned entry = static_cast<unsigned>(((phase + t) / entry_us) % 16);
+      const bool planned = entry >= 4;
+      const bool router = t < start ? planned : discovery_on_router(t - start, entry, planned);
+      if (!router && t >= start && t < start + 2 * kDiscoveryPassUs) heard |= 1u << entry;
+      on_router = router ? on_router + 1000 : 0;
+      if (on_router >= 50000) last_visit = t;
+      assert(t - last_visit < 1000000);
+    }
+    assert(heard == 0xffffu);
+  }
 }
 
 void test_station_plan() {
@@ -973,6 +1001,7 @@ int main() {
   test_router_keeps_two_entries();
   test_router_visit_ends_with_the_sleep_frame();
   test_dwell_on_awdl_channel_less_often();
+  test_discovery_covers_phone_without_starving_gateway();
   test_station_plan();
   std::puts("mtk_awdl_test: all tests passed");
   return 0;
