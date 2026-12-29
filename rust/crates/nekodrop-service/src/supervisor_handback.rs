@@ -10,10 +10,11 @@ impl Supervisor {
                 && d.problem == 10
         });
         let code10 = failed.is_some();
+        let bind_pending = code10 && self.hw.bind_pending(c);
         let mut s = self.lock();
         // This is a physical adapter failure, independent of which request is current.
-        let save_error = if let Some(failed) = failed {
-            s.config.power_cycle_required.insert(failed.instance_id.to_ascii_uppercase(), failed.inf_path);
+        let save_error = if let Some(failed) = failed.as_ref() {
+            s.config.power_cycle_required.insert(failed.instance_id.to_ascii_uppercase(), failed.inf_path.clone());
             self.hw.persist(&s.config).err()
         } else {
             None
@@ -23,6 +24,16 @@ impl Supervisor {
             s.rt.resume = false;
             s.rt.retry_at = None;
             s.rt.dma_until = None;
+            if !bind_pending {
+                if let Some(failed) = failed {
+                    // The native INF is attached and no bind can arrive late.
+                    // Keep the failure hold, but release our stale ownership
+                    // so a passive reopen does not restart this native card.
+                    s.rt.card = Some(failed);
+                    s.rt.bind_attempted = false;
+                    s.rt.proxy_ready = false;
+                }
+            }
         }
         drop(s);
         if let Some(error) = save_error {
@@ -184,16 +195,12 @@ impl Supervisor {
         let mut native_only_hold = false;
         if let Some(c) = card.or_else(|| self.hw.find(None)) {
             let current = self.hw.find(Some(&c.instance_id));
-            let native_inf = cfg.power_cycle_required.get(&c.instance_id.to_ascii_uppercase());
-            let native_locked = native_inf.is_some();
-            let native_owner = current.as_ref().is_some_and(|d| {
-                d.instance_id.eq_ignore_ascii_case(&c.instance_id) && !card::bound_to_proxy(d)
-                    && (native_inf.is_some_and(|inf| inf.eq_ignore_ascii_case(&d.inf_path))
-                        || crate::card_catalog::is_vendor_provider_match(&d.profile, &d.provider))
-            });
-            let ours = !(native_locked && native_owner) && (card::bound_to_proxy(&c)
+            let native_locked = cfg.power_cycle_required.contains_key(&c.instance_id.to_ascii_uppercase());
+            // A timed-out proxy bind may still complete after the native INF
+            // was observed. Keep ownership until it settles and is returned.
+            let ours = card::bound_to_proxy(&c)
                 || current.as_ref().is_some_and(card::bound_to_proxy)
-                || claimed);
+                || claimed;
             if !ours && native_locked {
                 let mut s = self.lock();
                 if s.rt.epoch == epoch && !s.config.card_off_bus {

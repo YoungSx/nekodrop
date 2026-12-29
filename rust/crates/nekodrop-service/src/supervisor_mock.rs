@@ -26,6 +26,7 @@ struct Sim {
     portal_tap: Option<Uuid>,
     restore_fail: bool,
     fail_proxy: bool,
+    proxy_bind_pending: bool,
     proxy_changes_owner_on_failure: bool,
     stop_output: Option<Output>,
     on_stop: Option<Box<dyn FnOnce() + Send>>,
@@ -89,7 +90,7 @@ impl MockHardwareBackend {
 }
 impl HardwareBackend for MockHardwareBackend {
     fn bind_pending(&self, _: &CardInfo) -> bool {
-        false
+        self.state().proxy_bind_pending
     }
     fn background(&self, job: Box<dyn FnOnce() + Send>) -> Option<std::thread::JoinHandle<()>> {
         job();
@@ -235,6 +236,9 @@ impl HardwareBackend for MockHardwareBackend {
     fn bind_proxy(&self, _: &CardInfo) -> Result<()> {
         self.record("proxy");
         let mut m = self.state();
+        if m.proxy_bind_pending {
+            return Err("driver bind pending".into());
+        }
         if m.fail_proxy {
             m.proxy |= m.proxy_changes_owner_on_failure;
             return Err("proxy failed".into());
@@ -1860,6 +1864,120 @@ fn explicit_retry_keeps_native_lock_until_verified_handback() {
     assert!(s.lock().config.power_cycle_required.is_empty());
     assert!(!s.lock().rt.hold);
     assert!(h.state().saved_config.as_ref().unwrap().power_cycle_required.is_empty());
+}
+
+#[test]
+fn native_lock_allows_relaunch_of_a_live_proxy_session() {
+    let (s, h, t) = setup(locked_native_config(NetMode::Dedicated), ChipKind::Mt792x);
+    h.state().code10 = 10;
+    s.boot();
+    s.tick(t);
+    s.tick(t + sec(1));
+    s.dispatch(1, &json!({"do":"wake","retry":true}), t + sec(10));
+    s.tick(t + sec(11));
+    h.line("ready on channel 149");
+    s.tick(t + sec(12));
+    assert_eq!(s.snapshot()["radio"], "on");
+    let hardware = s.snapshot()["hardwareId"].clone();
+    let throughput = !s.snapshot()["highThroughput"].as_bool().unwrap();
+    h.state().ops.clear();
+    s.dispatch(1, &json!({"do":"radio-profile","card":hardware,
+        "options":{"highThroughput":throughput,"pinChannel":44}}), t + sec(13));
+    s.tick(t + sec(14));
+    h.line("ready on channel 44");
+    s.tick(t + sec(15));
+    assert_eq!(s.snapshot()["radio"], "on");
+    assert_eq!(s.snapshot()["channel"], 44);
+    assert!(s.lock().config.power_cycle_required.contains_key("PCI\\MOCK"));
+    assert!(!s.lock().rt.hold);
+    let m = h.state();
+    assert_eq!(m.ops.iter().filter(|op| *op == "radio").count(), 1);
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart")));
+}
+
+#[test]
+fn native_lock_stops_automatic_restarts_after_proxy_exit() {
+    let (s, h, t) = setup(locked_native_config(NetMode::Dedicated), ChipKind::Mt792x);
+    h.state().code10 = 10;
+    s.boot();
+    s.tick(t);
+    s.tick(t + sec(1));
+    s.dispatch(1, &json!({"do":"wake","retry":true}), t + sec(10));
+    s.tick(t + sec(11));
+    h.line("ready on channel 149");
+    s.tick(t + sec(12));
+    {
+        let mut m = h.state();
+        m.ops.clear();
+        m.radio = false;
+        m.awdl = false;
+    }
+    for n in [20, 26, 27, 60, 120] { s.tick(t + sec(n)); }
+    assert!(s.lock().config.power_cycle_required.contains_key("PCI\\MOCK"));
+    assert!(s.lock().rt.hold);
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "radio")), "failed session restarted: {:?}", m.ops);
+}
+
+#[test]
+fn native_lock_relaunch_never_bypasses_unverified_cleanup() {
+    let (s, h, t) = setup(locked_native_config(NetMode::Dedicated), ChipKind::Mt792x);
+    h.state().code10 = 10;
+    s.boot();
+    s.tick(t);
+    s.tick(t + sec(1));
+    s.dispatch(1, &json!({"do":"wake","retry":true}), t + sec(10));
+    s.tick(t + sec(11));
+    h.line("ready on channel 149");
+    s.tick(t + sec(12));
+    {
+        let mut m = h.state();
+        m.ops.clear();
+        m.stop_output = Some(Output {
+            generation: m.generation, radio: true,
+            line: "shutdown: DMA stop could not be verified".into(),
+        });
+    }
+    let hardware = s.snapshot()["hardwareId"].clone();
+    s.dispatch(1, &json!({"do":"radio-profile","card":hardware,"options":{"pinChannel":44}}), t + sec(13));
+    for n in [14, 15, 60] { s.tick(t + sec(n)); }
+    assert!(s.lock().config.card_off_bus);
+    assert!(s.lock().config.power_cycle_required.contains_key("PCI\\MOCK"));
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart" | "radio")), "cleanup hold bypassed: {:?}", m.ops);
+}
+
+#[test]
+fn native_lock_waits_for_pending_proxy_bind_before_handback() {
+    let (s, h, t) = setup(locked_native_config(NetMode::Dedicated), ChipKind::Mt792x);
+    h.state().code10 = 10;
+    s.boot();
+    s.tick(t);
+    s.tick(t + sec(1));
+    {
+        let mut m = h.state();
+        m.ops.clear();
+        m.proxy_bind_pending = true;
+    }
+    s.dispatch(1, &json!({"do":"wake","retry":true}), t + sec(10));
+    s.tick(t + sec(11));
+    s.tick(t + sec(12));
+    assert!(s.lock().rt.stopping, "pending bind was reported as handed back");
+    assert!(!s.lock().rt.vendor_returned);
+    assert!(s.lock().rt.bind_attempted);
+    assert!(!h.state().ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart")));
+    {
+        let mut m = h.state();
+        m.proxy_bind_pending = false;
+        m.proxy = true;
+        m.code10 = 0;
+    }
+    s.tick(t + sec(15));
+    h.ordered(&["proxy", "vendor"]);
+    assert_eq!(s.snapshot()["radio"], "off");
+    assert!(s.lock().rt.vendor_returned);
+    assert!(!h.state().proxy);
+    assert!(s.lock().config.power_cycle_required.is_empty());
 }
 
 #[test]
