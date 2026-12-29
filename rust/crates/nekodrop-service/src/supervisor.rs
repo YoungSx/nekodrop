@@ -174,6 +174,8 @@ struct SupervisorRuntime {
     shutdown: bool,
     suspended: bool,
     resume_after_suspend: bool,
+    /// The association active before sleep, including a manually selected network.
+    resume_network: Option<WlanNetwork>,
     retained: bool,
     switch: Option<(bool, u64, Instant)>,
     version: u64,
@@ -257,6 +259,7 @@ impl SupervisorRuntime {
             shutdown: false,
             suspended: false,
             resume_after_suspend: false,
+            resume_network: None,
             retained: false,
             switch: None,
             version: 0,
@@ -802,6 +805,10 @@ impl Supervisor {
             }
             s.rt.suspended = true;
             s.rt.resume_after_suspend = s.rt.wanted || s.rt.resume || s.rt.retained;
+            s.rt.resume_network = s.rt.net.clone().filter(|_| {
+                s.wifi == "connected" && !s.rt.user_off
+                    && s.effective_mode() == NetMode::Concurrent
+            });
             s.stop();
             (s.traits(), s.rt.generation, s.rt.epoch)
         };
@@ -823,6 +830,7 @@ impl Supervisor {
                 s.config.card_off_bus = true;
                 s.rt.hold = true;
                 s.rt.resume_after_suspend = false;
+                s.rt.resume_network = None;
                 s.state = RadioState::Error;
                 s.detail = CARD_RECOVERY_DETAIL.into();
                 self.save(&s);
