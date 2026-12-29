@@ -270,7 +270,7 @@ pub fn run_from_args(args: Vec<String>) -> ExitCode {
 async fn run_service_loop(
     external_stop: Option<tokio::sync::watch::Receiver<bool>>,
     mut wake: tokio::sync::watch::Receiver<Option<std::time::Instant>>,
-    power_supervisor: Option<Arc<std::sync::OnceLock<Arc<Supervisor>>>>,
+    power_supervisor: Option<Arc<std::sync::OnceLock<(Arc<Supervisor>, tokio::runtime::Handle)>>>,
 ) -> std::io::Result<()> {
     let _lease = tokio::task::spawn_blocking(|| {
         recovery::lease(&default_data_dir(), std::time::Duration::from_secs(100))
@@ -306,7 +306,7 @@ async fn run_service_loop(
             .with_state_callback(Arc::new(move |snap| pipe_for_cb.broadcast_state(snap))),
     );
     if let Some(power_supervisor) = power_supervisor {
-        let _ = power_supervisor.set(sup.clone());
+        let _ = power_supervisor.set((sup.clone(), tokio::runtime::Handle::current()));
     }
 
     let (stop_tx, stop_rx) = match external_stop {
@@ -398,7 +398,7 @@ fn run_windows_service() -> windows_service::Result<()> {
             service_control_handler::ServiceStatusHandle,
         >::new());
         let stop_status = stopping.clone();
-        let power_supervisor = Arc::new(std::sync::OnceLock::<Arc<Supervisor>>::new());
+        let power_supervisor = Arc::new(std::sync::OnceLock::<(Arc<Supervisor>, tokio::runtime::Handle)>::new());
         let power_handler = power_supervisor.clone();
         let status_handle =
             match service_control_handler::register(SERVICE_NAME, move |ev| match ev {
@@ -419,7 +419,10 @@ fn run_windows_service() -> windows_service::Result<()> {
                 }
                 ServiceControl::PowerEvent(event) => {
                     if matches!(event, PowerEventParam::Suspend) {
-                        if let Some(sup) = power_handler.get() {
+                        if let Some((sup, runtime)) = power_handler.get() {
+                            // SCM invokes this callback on its own thread. The
+                            // daemon stop path needs the service's Tokio reactor.
+                            let _runtime = runtime.enter();
                             sup.suspend();
                         }
                     }
