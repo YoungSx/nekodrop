@@ -597,15 +597,14 @@ public static class CardCatalog
               RadioBackends.Chip(ChipKind.Mt7925).ChannelFor(149, "JP") == 149 && RadioBackends.Chip(ChipKind.Mt7902).ChannelFor(6, "TW") == 6,
               "chip start channels");
 
-        // The Intel IDs checked below, plus the Ma AX211 (7E40), BE200, AC 9560 (A370),
-        // RTL8852CE, RTL8852BE (B852/B85B), RTL8922AE (8922/892B), RTL8821CE (C821),
-        // MT7902, MT7925 and its RZ717 ID (#195), five MT7922/MT7921/MT7920 IDs,
-        // three MT7927 IDs, Qualcomm WCN7850 (17CB:1107), the RTL8832CU USB adapter
-        // and the RTL8821CU and RTL8811CU USB adapters: 44 active profiles.
+        // Match the Rust catalog self-test. PCI has 22 Intel, 7 Realtek,
+        // 12 MediaTek and 1 Qualcomm profile. USB has 4 profiles.
+        const int expectedActive = 46;
+        Check(ActiveProfiles.Count == expectedActive, $"{ActiveProfiles.Count} active profiles, expected {expectedActive}");
+        Check(AllProfiles.Count == ActiveProfiles.Count, $"{AllProfiles.Count} total profiles, expected {ActiveProfiles.Count}");
+
         string[] intel = ["43F0", "A0F0", "02F0", "06F0", "34F0", "3DF0", "4DF0",
                           "2723", "2725", "7A70", "7AF0", "51F0", "51F1", "54F0", "7F70", "7740", "A840", "7E40", "E440"];
-        Check(ActiveProfiles.Count == intel.Length + 25, $"{ActiveProfiles.Count} active profiles, expected {intel.Length + 25}");
-        Check(AllProfiles.Count == ActiveProfiles.Count, $"{AllProfiles.Count} total profiles, expected {ActiveProfiles.Count}");
         foreach (var dev in intel)
         {
             var subsystem = dev switch { "A840" => "00E4", "E440" => "4110", _ => "0090" }; // A840 with 0090 and E440 with 0094 are AX211, checked below
