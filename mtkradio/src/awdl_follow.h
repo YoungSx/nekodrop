@@ -65,9 +65,36 @@ inline bool map_peer_frame(uint8_t *f, size_t len, uint8_t from, uint8_t to) {
   return any;
 }
 
+/* Keep the station responsive while a nearby phone sends periodic unicast discovery
+ * traffic. A burst can start before the peer has advertised a schedule. Count only
+ * frames actually accepted for TX or addressed to us, not retries of a full queue. */
+class StationActivity {
+public:
+  void note_frame(uint64_t now_us) {
+    if (!_frames || now_us - _start_us >= kWindowUs) {
+      _start_us = now_us;
+      _frames = 0;
+    }
+    if (++_frames == kBurstFrames) {
+      _last_burst_us = now_us;
+      _frames = 0;
+    }
+  }
+
+  bool moving(uint64_t now_us) const {
+    return _last_burst_us && now_us - _last_burst_us < awdl_plan::kDataHoldUS;
+  }
+
+private:
+  static constexpr uint64_t kWindowUs = 500000;
+  static constexpr unsigned kBurstFrames = 16;
+  uint64_t _start_us = 0, _last_burst_us = 0;
+  unsigned _frames = 0;
+};
+
 /* Tells a transfer from the short exchanges around it (Bonjour, the accept question): it
  * starts after two half-seconds in a row with 40 or more unicast data frames each, and ends
- * after 8 s without one. An idle phone does not answer AWDL unicast on its router's channel,
+ * after 8 s without a busy window. An idle phone does not answer AWDL unicast on its router's channel,
  * and a check without the long tail loses the phone when a transfer stalls for a moment. */
 class TransferDetector {
 public:
@@ -80,12 +107,13 @@ public:
   }
 
   void tick(uint64_t now_us) {
-    if (_active && now_us - _last_us > kIdleUs) {
+    if (_active && now_us - _last_busy_us > kIdleUs) {
       _active = false;
       _busy = 0;
     }
     if (now_us - _window_us < kWindowUs) return;
     _busy = _frames >= kFrames ? _busy + 1 : 0;
+    if (_busy) _last_busy_us = _last_us;
     if (_busy >= kWindows) _active = true;
     _frames = 0;
     _window_us = now_us;
@@ -95,7 +123,7 @@ public:
   bool quiet(uint64_t now_us) const { return !_last_us || now_us - _last_us > kIdleUs; }
 
 private:
-  uint64_t _window_us = 0, _last_us = 0;
+  uint64_t _window_us = 0, _last_us = 0, _last_busy_us = 0;
   unsigned _frames = 0, _busy = 0;
   bool _active = false;
 };

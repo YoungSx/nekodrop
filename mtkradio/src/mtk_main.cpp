@@ -617,7 +617,7 @@ int main(int argc, char **argv) {
    * idle router one entry of 16, about 50 ms a second: too little for the service's gateway
    * check, whose rejoin then lost the phone in mid-transfer. So the router gets two entries,
    * AWDL data stops shortly before one, and a visit lasts until the frames for the AP are out. */
-  constexpr uint64_t kSessionHoldUs = 20000000; /* data plan kept while the user is asked */
+  awdl_follow::StationActivity station_activity;
   constexpr uint64_t kYieldRepeatUs = 20000000; /* the service holds its check 30 s per event */
   bool sharing = false;
   awdl_follow::RouterStay router_stay;
@@ -921,8 +921,8 @@ int main(int argc, char **argv) {
   };
 
   auto update_plan = [&](uint64_t t, uint8_t s) {
-    const uint64_t hold = follow_phone ? kSessionHoldUs : awdl_plan::kDataHoldUS;
-    const bool moving = last_awdl_data_us && t - last_awdl_data_us < hold;
+    const bool moving = follow_phone ? station_activity.moving(t)
+                                     : last_awdl_data_us && t - last_awdl_data_us < awdl_plan::kDataHoldUS;
     infra_meter.note(t, sta->rx_packets() + sta->tx_packets(), sta->rx_bytes() + sta->tx_bytes());
     uint8_t next_away[16];
     if (!moving ||
@@ -1420,6 +1420,7 @@ int main(int argc, char **argv) {
                   tx_sent++;
                 }
                 peers.commit_qos_seq(frame + 4, next_qos_seq, now);
+                if (timeshare && follow_phone) station_activity.note_frame(now);
                 phones.note_data(frame + 4, now);
                 for (size_t i = 0; i < amsdu_frames; i++) awdl_tx_q.pop_front();
                 continue;
@@ -1473,7 +1474,10 @@ int main(int argc, char **argv) {
             tx_sent++;
           }
           if (assigned_qos_seq) peers.commit_qos_seq(frame + 4, next_qos_seq, now);
-          if (is_data && is_unicast) phones.note_data(frame + 4, now);
+          if (is_data && is_unicast) {
+            if (timeshare && follow_phone) station_activity.note_frame(now);
+            phones.note_data(frame + 4, now);
+          }
         }
         awdl_tx_q.pop_front();
       }
@@ -1560,6 +1564,8 @@ int main(int argc, char **argv) {
           std::memcmp(f.data + 4, own_mac.data(), 6) == 0) {
         rx_to_us++;
         last_awdl_data_us = heard;
+        if (timeshare && follow_phone && is_awdl_bssid(f.data, f.len))
+          station_activity.note_frame(heard);
         peers.note_unicast_rx(f.data + 10, heard, f.dbm);
         phones.note_data(f.data + 10, heard);
       }

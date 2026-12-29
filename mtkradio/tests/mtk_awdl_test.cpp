@@ -599,6 +599,25 @@ void test_map_peer_frame_to_awdl_channel() {
   assert(!awdl_follow::map_peer_frame(f.data(), f.size() - 1, 40, 44) && f == original);
 }
 
+void test_station_activity_ignores_periodic_unicast() {
+  awdl_follow::StationActivity activity;
+  uint64_t t = 1000000;
+  // Discovery continues well past the old 20 s hold, before and after a transfer.
+  const auto discovery = [&]() {
+    for (unsigned i = 0; i < 120; i++, t += 250000) activity.note_frame(t);
+    assert(!activity.moving(t));
+  };
+  discovery();
+  for (unsigned i = 0; i < 32; i++, t += 10000) activity.note_frame(t);
+  assert(activity.moving(t));
+  t += 2000000;
+  assert(activity.moving(t));
+  for (unsigned i = 0; i < 32; i++, t += 10000) activity.note_frame(t);
+  t += 2000000;
+  assert(activity.moving(t));
+  discovery();
+}
+
 void test_transfer_detector() {
   awdl_follow::TransferDetector d;
   uint64_t t = 1000000;
@@ -618,7 +637,7 @@ void test_transfer_detector() {
   assert(d.active());
   for (int i = 0; i < 14; i++) half_second(0); /* a stall */
   assert(d.active());
-  for (int i = 0; i < 3; i++) half_second(0);
+  for (int i = 0; i < 3; i++) half_second(2); /* discovery cannot prolong the stall */
   assert(!d.active());
 }
 
@@ -948,6 +967,7 @@ int main() {
   test_follow_the_phone_with_the_transfer();
   test_map_peer_frame_to_awdl_channel();
   test_transfer_detector();
+  test_station_activity_ignores_periodic_unicast();
   test_second_channel_in_a_transfer();
   test_frames_for_a_peer_elsewhere_wait_aside();
   test_router_keeps_two_entries();
