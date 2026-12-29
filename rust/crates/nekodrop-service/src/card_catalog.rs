@@ -406,6 +406,37 @@ fn matches_prefix_id(instance_id: &str, prefix: &str) -> bool {
     bytes.len() == pbytes.len() || matches!(bytes[pbytes.len()], b'&' | b'\\')
 }
 
+/// A board being tested for 5 GHz concurrent Wi-Fi. This does not change its
+/// shipped capabilities: the service requires a deliberate session-only opt-in.
+pub fn experimental_concurrent_candidate(profile: &AdapterProfile, instance_id: &str) -> bool {
+    profile.plugin_id.is_none() && profile.chip == ChipKind::Mt792x
+        && profile.vendor_id.eq_ignore_ascii_case("14C3")
+        && profile.device_id.eq_ignore_ascii_case("7961")
+        && matches_prefix_id(instance_id, r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00")
+}
+
+#[cfg(test)]
+#[test]
+fn mt7921_concurrent_candidate_is_board_and_revision_specific() {
+    let target = r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00";
+    let profile = match_active(target).unwrap();
+    assert!(!profile.capabilities.supports_concurrent_wifi);
+    assert!(experimental_concurrent_candidate(&profile, target));
+    assert!(experimental_concurrent_candidate(&profile, &format!("{}\\TEST", target.to_ascii_lowercase())));
+    for other in [
+        r"PCI\VEN_14C3&DEV_7961", r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B",
+        r"PCI\VEN_14C3&DEV_7961&SUBSYS_46821A3B&REV_00",
+        r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_01",
+        r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_000",
+        r"PCI\VEN_14C3&DEV_79610&SUBSYS_46801A3B&REV_00",
+        r"PCI\VEN_14C3&DEV_0608&SUBSYS_46801A3B&REV_00",
+    ] {
+        assert!(!experimental_concurrent_candidate(&profile, other), "{other}");
+    }
+    let sibling = match_active(r"PCI\VEN_14C3&DEV_0616").unwrap();
+    assert!(!experimental_concurrent_candidate(&sibling, target));
+}
+
 /// The entry of [`WCN7850_VERIFIED_SUBSYS_IDS`] that `instance_id` belongs to, or
 /// `None` for any other board (including a bare `17CB:1107`).
 pub fn wcn7850_verified_subsys_id(instance_id: &str) -> Option<&'static str> {

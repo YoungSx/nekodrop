@@ -389,6 +389,108 @@ fn setup(cfg: ServiceConfig, chip: ChipKind) -> (Supervisor, Arc<MockHardwareBac
 fn sec(n: u64) -> Duration {
     Duration::from_secs(n)
 }
+
+#[cfg(test)]
+fn concurrent_test_board(cfg: ServiceConfig) -> (Supervisor, Arc<MockHardwareBackend>, Instant) {
+    let id = r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00\TEST";
+    let h = Arc::new(MockHardwareBackend::with_profile(crate::card_catalog::match_active(id).unwrap()));
+    h.state().instance_id = Some(id.into());
+    h.state().current = Some(WlanNetwork {
+        ssid: "Home".into(), channel: 44, passphrase: Some("password".into()),
+        ..Default::default()
+    });
+    let s = Supervisor::with_backend(cfg, &RadioPluginHost::default(), h.clone());
+    let t = Instant::now();
+    s.boot();
+    s.tick(t);
+    (s, h, t)
+}
+
+#[test]
+fn concurrent_board_requires_an_explicit_session_opt_in() {
+    let (s, h, t) = concurrent_test_board(ServiceConfig::default());
+    assert_eq!(s.snapshot()["experimentalConcurrentAvailable"], true);
+    assert_eq!(s.snapshot()["experimentalConcurrentEnabled"], false);
+    assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+    assert!(!h.state().radio);
+    s.dispatch(1, &json!({"do":"mode","mode":"concurrent"}), t + sec(1));
+    s.tick(t + sec(2));
+    assert!(!h.state().radio);
+    let card = s.snapshot()["hardwareId"].clone();
+    s.dispatch(1, &json!({"do":"experimental-concurrent","card":card,"on":true}), t + sec(3));
+    s.tick(t + sec(4));
+    h.line("ready on channel 44");
+    s.tick(t + sec(5));
+    assert_eq!(s.snapshot()["effectiveMode"], "concurrent");
+    assert_eq!(s.snapshot()["radio"], "on");
+    assert_eq!(s.snapshot()["concurrentSupported"], true);
+    assert!(h.state().last_launch.as_ref().unwrap().args.iter().any(|arg| arg == "--sta-config"));
+    s.dispatch(1, &json!({"do":"experimental-concurrent","card":card,"on":false}), t + sec(6));
+    s.tick(t + sec(7));
+    assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+    assert!(!h.state().proxy);
+    assert!(s.lock().rt.vendor_returned);
+}
+
+#[test]
+fn concurrent_test_opt_in_cannot_override_cleanup_hold() {
+    let (s, h, t) = concurrent_test_board(ServiceConfig { card_off_bus: true, ..Default::default() });
+    h.state().proxy = true;
+    h.state().ops.clear();
+    let card = s.snapshot()["hardwareId"].clone();
+    s.dispatch(1, &json!({"do":"experimental-concurrent","card":card,"on":true}), t + sec(1));
+    for n in [2, 3, 60] { s.tick(t + sec(n)); }
+    assert!(s.lock().config.card_off_bus);
+    assert!(s.lock().rt.hold);
+    let m = h.state();
+    assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "vendor" | "restart" | "radio")), "cleanup bypass: {:?}", m.ops);
+}
+
+#[test]
+fn concurrent_test_opt_in_ends_on_service_restart_and_wake() {
+    for wake in [false, true] {
+        let (s, h, t) = concurrent_test_board(ServiceConfig::default());
+        let card = s.snapshot()["hardwareId"].clone();
+        s.dispatch(1, &json!({"do":"experimental-concurrent","card":card,"on":true}), t + sec(1));
+        s.tick(t + sec(2));
+        h.line("ready on channel 44");
+        s.tick(t + sec(3));
+        assert_eq!(s.snapshot()["radio"], "on");
+        h.state().ops.clear();
+        if wake {
+            s.woke(t + sec(10));
+            s.tick(t + sec(11));
+            assert_eq!(s.snapshot()["experimentalConcurrentEnabled"], false);
+            assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+        } else {
+            let saved = h.state().saved_config.clone().unwrap();
+            let reopened = Supervisor::with_backend(saved, &RadioPluginHost::default(), h.clone());
+            reopened.boot();
+            reopened.tick(t + sec(10));
+            assert_eq!(reopened.snapshot()["experimentalConcurrentEnabled"], false);
+            assert_eq!(reopened.snapshot()["effectiveMode"], "ondemand");
+        }
+        let m = h.state();
+        assert!(!m.radio && !m.proxy);
+        assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "radio")), "experiment restarted: {:?}", m.ops);
+    }
+}
+
+#[test]
+fn concurrent_test_opt_in_rejects_stale_or_malformed_requests() {
+    let (s, h, t) = concurrent_test_board(ServiceConfig::default());
+    h.state().ops.clear();
+    let card = s.snapshot()["hardwareId"].clone();
+    for cmd in [
+        json!({"do":"experimental-concurrent","card":"other","on":true}),
+        json!({"do":"experimental-concurrent","card":card,"on":"true"}),
+        json!({"do":"experimental-concurrent","card":card}),
+    ] { s.dispatch(1, &cmd, t + sec(1)); }
+    s.tick(t + sec(2));
+    assert_eq!(s.snapshot()["experimentalConcurrentEnabled"], false);
+    assert!(!h.state().radio);
+}
+
 fn boot(s: &Supervisor, h: &MockHardwareBackend, t: Instant) {
     s.boot();
     s.tick(t);
@@ -1553,7 +1655,7 @@ fn control_contract() {
     let snapshot = s.snapshot();
     assert_eq!(snapshot["channelWidth"], 0);
     assert_eq!(snapshot["supportedWidths"], json!([20, 40, 80]));
-    let expected="event radio mode modeChanging stationRetained effectiveMode channel country fastUnlock coexPlan pinChannel supportedWidths channelWidth highThroughput dataPlaneAccel stationWifi6 radioSaved radioTrial supportedOptions keepWindowsMac keepBleBeaconDuringTransfer quickReleaseOnDemand idleSeconds card hardwareId manualCard manualModel wifi wifiCategory stationTapId detail deaf ssid scanning wifiError concurrentFallback concurrentSupported networks known";
+    let expected="event radio mode modeChanging stationRetained effectiveMode channel country fastUnlock coexPlan pinChannel supportedWidths channelWidth highThroughput dataPlaneAccel stationWifi6 radioSaved radioTrial supportedOptions keepWindowsMac keepBleBeaconDuringTransfer quickReleaseOnDemand idleSeconds card hardwareId manualCard manualModel wifi wifiCategory stationTapId detail deaf ssid scanning wifiError concurrentFallback concurrentSupported experimentalConcurrentAvailable experimentalConcurrentEnabled networks known";
     assert_eq!(snapshot["keepBleBeaconDuringTransfer"], false);
     assert_eq!(
         snapshot.as_object().unwrap().len(),

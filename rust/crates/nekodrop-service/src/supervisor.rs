@@ -191,6 +191,9 @@ struct SupervisorRuntime {
     /// One deliberate native Code 10 retry, scoped to the current request.
     /// This never overrides the independent proxy/DMA recovery gate.
     native_retry_epoch: Option<u64>,
+    /// Explicit concurrent experiment for this PnP instance, never serialized.
+    /// A service restart or sleep/wake returns the board to on-demand operation.
+    experimental_concurrent_card: Option<String>,
     retries: u32,
     retry_at: Option<Instant>,
     dma_until: Option<Instant>,
@@ -271,6 +274,7 @@ impl SupervisorRuntime {
             he: false,
             hold: false,
             native_retry_epoch: None,
+            experimental_concurrent_card: None,
             retries: 0,
             retry_at: None,
             dma_until: None,
@@ -615,9 +619,25 @@ impl SupervisorInner {
         cfg
     }
 
+    fn experimental_concurrent_available(&self) -> bool {
+        self.active_profile.as_ref().is_some_and(|p| {
+            crate::card_catalog::experimental_concurrent_candidate(p, &self.active_instance_id)
+        })
+    }
+
+    fn experimental_concurrent_enabled(&self) -> bool {
+        self.experimental_concurrent_available()
+            && self.rt.experimental_concurrent_card.as_ref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&self.active_instance_id))
+    }
+
+    fn concurrent_supported(&self) -> bool {
+        self.caps.supports_concurrent_wifi || self.experimental_concurrent_enabled()
+    }
+
     pub fn effective_mode(&self) -> NetMode {
         match self.config.mode {
-            NetMode::Concurrent if !self.caps.supports_concurrent_wifi => NetMode::OnDemand,
+            NetMode::Concurrent if !self.concurrent_supported() => NetMode::OnDemand,
             NetMode::Concurrent if !self.concurrent_fallback.is_empty() => NetMode::OnDemand,
             other => other,
         }
@@ -677,7 +697,9 @@ impl SupervisorInner {
             "scanning": self.scanning,
             "wifiError": self.wifi_error,
             "concurrentFallback": self.concurrent_fallback,
-            "concurrentSupported": self.active_profile.is_none() || self.caps.supports_concurrent_wifi,
+            "concurrentSupported": self.active_profile.is_none() || self.concurrent_supported(),
+            "experimentalConcurrentAvailable": self.experimental_concurrent_available(),
+            "experimentalConcurrentEnabled": self.experimental_concurrent_enabled(),
             "networks": self.networks(),
             "known": known,
         });
@@ -782,6 +804,13 @@ impl Supervisor {
     /// next tick restarts a radio that was started before that.
     pub fn woke(&self, at: Instant) {
         let mut s = self.lock();
+        let was_concurrent = s.effective_mode() == NetMode::Concurrent;
+        if s.rt.experimental_concurrent_card.take().is_some() {
+            s.note("experimental concurrent Wi-Fi ended after Windows woke; using on-demand mode");
+            if was_concurrent && s.effective_mode() != NetMode::Concurrent {
+                s.stop();
+            }
+        }
         s.rt.woke = s.rt.woke.max(Some(at));
     }
 
@@ -1174,6 +1203,18 @@ impl Supervisor {
                 if retry && !ble {
                     s.allow_native_retry_once();
                 }
+            }
+            "experimental-concurrent" => {
+                let Some(on) = cmd["on"].as_bool() else { return replies; };
+                if !s.experimental_concurrent_available()
+                    || s.active_profile.as_ref().is_none_or(|p| cmd["card"] != p.hardware_id())
+                {
+                    return replies;
+                }
+                s.rt.experimental_concurrent_card = on.then(|| s.active_instance_id.clone());
+                s.mode(if on { NetMode::Concurrent } else { NetMode::OnDemand });
+                if on { s.allow_native_retry_once(); }
+                save = true;
             }
             "mode" => {
                 if let Some(m) = cmd["mode"].as_str().and_then(NetMode::parse_wire) {
