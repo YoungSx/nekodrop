@@ -94,8 +94,8 @@ private:
 
 /* Tells a transfer from the short exchanges around it (Bonjour, the accept question): it
  * starts after two half-seconds in a row with 40 or more unicast data frames each, and ends
- * after 8 s without a busy window. An idle phone does not answer AWDL unicast on its router's channel,
- * and a check without the long tail loses the phone when a transfer stalls for a moment. */
+ * after 8 s without data. With a station, only busy windows extend the transfer so that
+ * discovery traffic cannot keep the card away from the router. */
 class TransferDetector {
 public:
   static constexpr uint64_t kWindowUs = 500000, kIdleUs = 8000000;
@@ -106,8 +106,9 @@ public:
     _last_us = now_us;
   }
 
-  void tick(uint64_t now_us) {
-    if (_active && now_us - _last_busy_us > kIdleUs) {
+  void tick(uint64_t now_us, bool with_station = false) {
+    const uint64_t last = with_station ? _last_busy_us : _last_us;
+    if (_active && now_us - last > kIdleUs) {
       _active = false;
       _busy = 0;
     }
@@ -191,10 +192,10 @@ public:
 
   /* Chooses the phone to follow: one with a transfer, else the one heard most. It stays until
    * it falls out of step or another one has a transfer and it has none. */
-  void tick(Clock::time_point at, uint64_t now_us) {
+  void tick(Clock::time_point at, uint64_t now_us, bool with_station = false) {
     const Phone *best = nullptr;
     for (Phone &p : _phones) {
-      p.transfer.tick(now_us);
+      p.transfer.tick(now_us, with_station);
       if (!p.window.valid(at)) continue;
       if (!best || rank(p) > rank(*best)) best = &p;
     }
