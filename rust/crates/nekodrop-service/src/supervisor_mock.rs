@@ -1753,6 +1753,26 @@ fn sleep_does_not_join_an_idle_saved_manual_network_with_ethernet() {
 }
 
 #[test]
+fn disconnect_during_sleep_cancels_the_previous_association() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    h.state().current = Some(WlanNetwork {
+        ssid: "Home".into(), channel: 161, passphrase: Some("password".into()),
+        ..Default::default()
+    });
+    boot(&s, &h, t);
+    h.line("event: wifi connected");
+    s.tick(t + sec(1));
+    s.suspend();
+    s.dispatch(1, &json!({"do":"wifi-disconnect"}), t + sec(10));
+    assert!(s.lock().rt.resume_network.is_none());
+    h.state().current = None;
+    s.woke(t + sec(50));
+    s.tick(t + sec(51));
+    s.tick(t + sec(52));
+    assert!(!h.state().last_launch.as_ref().unwrap().args.iter().any(|arg| arg == "--sta-config"));
+}
+
+#[test]
 fn delayed_ready_cannot_release_a_cleanup_hold_in_the_same_batch() {
     let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
     boot(&s, &h, t);

@@ -493,6 +493,9 @@ impl SupervisorInner {
         }
         let prev = self.effective_mode();
         self.config.mode = m;
+        if m != NetMode::Concurrent {
+            self.rt.resume_network = None;
+        }
         self.rt.hold = false;
         self.rt.quick = None;
         self.concurrent_fallback.clear();
@@ -787,6 +790,9 @@ impl Supervisor {
                 s.queue(Work::Return);
                 s.rt.resume = resume && !s.config.paused_after_quit
                     && s.effective_mode().is_always_on();
+                if !s.rt.resume {
+                    s.rt.resume_network = None;
+                }
                 s.note("Windows woke from sleep; restoring the native Wi-Fi driver before restarting the radio");
             }
             return;
