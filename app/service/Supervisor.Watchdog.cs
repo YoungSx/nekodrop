@@ -97,7 +97,7 @@ public sealed partial class Supervisor
             {
                 suspended = _suspended;
                 resume = _suspended && _resumeAfterSuspend && !_cfg.CardOffBus
-                    && !_cfg.PausedAfterQuit && EffectiveMode() is NetMode.Concurrent or NetMode.Dedicated;
+                    && !_cfg.PausedAfterQuit && EffectiveMode() == NetMode.Concurrent;
                 _suspended = _resumeAfterSuspend = false;
             }
             if (suspended)
