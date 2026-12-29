@@ -1631,6 +1631,100 @@ fn sleep_and_wake() {
     s.tick(t + sec(1));
     assert!(!h.state().ops[quiet..].iter().any(|o| o == "kill"));
 }
+
+#[cfg_attr(test, test)]
+fn mtk_suspend_stops_dma_before_sleep_and_restores_before_launch() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    boot(&s, &h, t);
+    h.state().ops.clear();
+    let generation = s.lock().rt.generation;
+    s.suspend();
+    assert!(s.lock().rt.suspended);
+    assert_eq!(s.snapshot()["mode"], "concurrent");
+    assert_eq!(s.snapshot()["radio"], "off");
+    assert!(!h.state().radio);
+    assert!(h.state().proxy);
+    h.ordered(&["kill"]);
+    let ops = h.state().ops.clone();
+    assert!(!ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart" | "proxy")));
+    s.suspend();
+    s.dispatch(1, &json!({"do":"wake"}), t + sec(10));
+    s.tick(t + sec(11));
+    assert_eq!(h.state().ops, ops);
+    h.state().lines.push(Output { generation, radio: true, line: "ready on channel 6".into() });
+    s.woke(t + sec(50));
+    s.tick(t + sec(51));
+    s.tick(t + sec(52));
+    h.line("ready on channel 6");
+    s.tick(t + sec(53));
+    h.ordered(&["kill", "vendor", "restart", "proxy", "radio"]);
+    assert!(!s.lock().rt.suspended);
+    assert!(!s.lock().config.card_off_bus);
+    assert_eq!(s.snapshot()["radio"], "on");
+}
+
+#[cfg_attr(test, test)]
+fn failed_suspend_cleanup_survives_ready_wake_and_service_restart() {
+    for line in ["shutdown: DMA stop could not be verified", "shutdown: register proxy I/O failed (Windows error 31)"] {
+        let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+        boot(&s, &h, t);
+        {
+            let mut m = h.state();
+            m.ops.clear();
+            m.stop_output = Some(Output { generation: m.generation, radio: true, line: line.into() });
+        }
+        s.suspend();
+        assert!(s.lock().config.card_off_bus);
+        assert!(h.state().saved_off_bus);
+        s.ingest_radio_line("ready on channel 6", t + sec(50));
+        s.woke(t + sec(50));
+        s.tick(t + sec(51));
+        assert!(s.lock().config.card_off_bus);
+        assert_eq!(s.snapshot()["radio"], "error");
+        assert!(!h.state().ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart" | "proxy" | "radio")));
+        let persisted = s.lock().config.clone();
+        let resumed = Supervisor::with_backend(persisted, &RadioPluginHost::default(), h.clone());
+        resumed.boot();
+        resumed.tick(t + sec(60));
+        assert!(resumed.lock().config.card_off_bus);
+        assert!(!h.state().ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart" | "proxy" | "radio")));
+    }
+}
+
+#[cfg_attr(test, test)]
+fn suspend_respects_pause_and_keeps_other_radio_backends_unchanged() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    boot(&s, &h, t);
+    s.suspend();
+    s.dispatch(1, &json!({"do":"mode","mode":"off"}), t + sec(10));
+    s.woke(t + sec(50));
+    s.tick(t + sec(51));
+    assert_eq!(s.snapshot()["mode"], "off");
+    assert!(!h.state().radio);
+    assert!(!h.state().proxy);
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Iwx);
+    boot(&s, &h, t);
+    let before = h.state().ops.clone();
+    s.suspend();
+    assert!(!s.lock().rt.suspended);
+    assert!(h.state().radio);
+    assert_eq!(h.state().ops, before);
+}
+
+#[test]
+fn delayed_ready_cannot_release_a_cleanup_hold_in_the_same_batch() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    boot(&s, &h, t);
+    h.state().ops.clear();
+    h.line("shutdown: DMA stop could not be verified");
+    h.line("ready on channel 6");
+    s.woke(t + sec(10));
+    s.tick(t + sec(11));
+    s.tick(t + sec(12));
+    assert!(s.lock().config.card_off_bus);
+    assert!(h.state().saved_off_bus);
+    assert!(!h.state().ops.iter().any(|op| matches!(op.as_str(), "vendor" | "restart" | "proxy" | "radio")));
+}
 /// Sleep wiped the MT7922: the radio cannot reset it and the Windows driver fails
 /// with Code 10 until the device is restarted (#474).
 fn sleep_wipes_the_card() {
@@ -1682,6 +1776,8 @@ fn failed_vendor_start_never_claims_handback_or_reclaims_on_passive_wake() {
             assert_eq!(st.state, RadioState::Error);
             assert!(st.detail.contains("Code 10"));
             assert!(st.rt.hold && st.rt.retry_at.is_none());
+            assert!(st.config.card_off_bus);
+            assert!(h.state().saved_off_bus);
             assert!(!st.rt.vendor_returned);
             assert!(!wake_can_start(false, st.rt.hold, false, false, false));
             assert!(wake_can_start(true, st.rt.hold, false, false, false));
@@ -2819,6 +2915,9 @@ fn mediatek_default_5ghz_and_auto_wifi_failure_stop() {
 }
 
 pub fn selftest() {
+    mtk_suspend_stops_dma_before_sleep_and_restores_before_launch();
+    failed_suspend_cleanup_survives_ready_wake_and_service_restart();
+    suspend_respects_pause_and_keeps_other_radio_backends_unchanged();
     mediatek_default_5ghz_and_auto_wifi_failure_stop();
     mt7925_skips_auto_scans_without_auto_connect_networks();
     mt7925_background_scan_uses_scan_bg_and_backs_off_after_airdrop_yield();

@@ -188,6 +188,8 @@ pub struct ChipTraits {
     pub live_station_mode_switch: bool,
     /// A running Wi-Fi scan is let finish before the radio stops (MT7921/MT7922, #54).
     pub finish_scan_before_stop: bool,
+    /// Stop the radio while the device is still powered before system sleep.
+    pub quiesce_before_suspend: bool,
     /// Radio receives one spatial stream, so `awdld` must not announce two (MT7902, #354).
     pub single_stream: bool,
     /// The chip cannot decode LDPC, so `awdld` must not announce it (RTL8821C, #694).
@@ -213,6 +215,7 @@ impl Default for ChipTraits {
             reports_firmware_mac: false,
             live_station_mode_switch: false,
             finish_scan_before_stop: false,
+            quiesce_before_suspend: false,
             single_stream: false,
             no_rx_ldpc: false,
             disable_awdl_black_hole_rotation: false,
@@ -352,6 +355,7 @@ pub fn chip_traits(chip: ChipKind) -> ChipTraits {
             stop: RadioStop::QuitCheckExit,
             slow_scan: true,
             finish_scan_before_stop: true,
+            quiesce_before_suspend: true,
             ..Default::default()
         },
         ChipKind::Mt7927 => ChipTraits {
@@ -924,6 +928,7 @@ mod tests {
                     stop: RadioStop::QuitCheckExit,
                     slow_scan: true,
                     finish_scan_before_stop: true,
+                    quiesce_before_suspend: true,
                     ..Default::default()
                 },
             ),

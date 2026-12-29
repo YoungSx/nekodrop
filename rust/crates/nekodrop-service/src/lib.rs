@@ -233,7 +233,7 @@ pub fn run_from_args(args: Vec<String>) -> ExitCode {
 
     if args.iter().any(|a| a == "--console") {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        return match rt.block_on(run_service_loop(None, tokio::sync::watch::channel(None).1)) {
+        return match rt.block_on(run_service_loop(None, tokio::sync::watch::channel(None).1, None)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 tracing::error!("console service failed: {e}");
@@ -262,7 +262,7 @@ pub fn run_from_args(args: Vec<String>) -> ExitCode {
     #[cfg(not(windows))]
     {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        let _ = rt.block_on(run_service_loop(None, tokio::sync::watch::channel(None).1));
+        let _ = rt.block_on(run_service_loop(None, tokio::sync::watch::channel(None).1, None));
         ExitCode::SUCCESS
     }
 }
@@ -270,6 +270,7 @@ pub fn run_from_args(args: Vec<String>) -> ExitCode {
 async fn run_service_loop(
     external_stop: Option<tokio::sync::watch::Receiver<bool>>,
     mut wake: tokio::sync::watch::Receiver<Option<std::time::Instant>>,
+    power_supervisor: Option<Arc<std::sync::OnceLock<Arc<Supervisor>>>>,
 ) -> std::io::Result<()> {
     let _lease = tokio::task::spawn_blocking(|| {
         recovery::lease(&default_data_dir(), std::time::Duration::from_secs(100))
@@ -304,6 +305,9 @@ async fn run_service_loop(
             }))
             .with_state_callback(Arc::new(move |snap| pipe_for_cb.broadcast_state(snap))),
     );
+    if let Some(power_supervisor) = power_supervisor {
+        let _ = power_supervisor.set(sup.clone());
+    }
 
     let (stop_tx, stop_rx) = match external_stop {
         Some(rx) => (None, rx),
@@ -394,6 +398,8 @@ fn run_windows_service() -> windows_service::Result<()> {
             service_control_handler::ServiceStatusHandle,
         >::new());
         let stop_status = stopping.clone();
+        let power_supervisor = Arc::new(std::sync::OnceLock::<Arc<Supervisor>>::new());
+        let power_handler = power_supervisor.clone();
         let status_handle =
             match service_control_handler::register(SERVICE_NAME, move |ev| match ev {
                 ServiceControl::Stop | ServiceControl::Shutdown => {
@@ -412,6 +418,11 @@ fn run_windows_service() -> windows_service::Result<()> {
                     ServiceControlHandlerResult::NoError
                 }
                 ServiceControl::PowerEvent(event) => {
+                    if matches!(event, PowerEventParam::Suspend) {
+                        if let Some(sup) = power_handler.get() {
+                            sup.suspend();
+                        }
+                    }
                     if matches!(event, PowerEventParam::ResumeAutomatic) {
                         let _ = wake_tx.send(Some(std::time::Instant::now()));
                     }
@@ -438,7 +449,7 @@ fn run_windows_service() -> windows_service::Result<()> {
         });
 
         if let Ok(rt) = tokio::runtime::Runtime::new() {
-            let _ = rt.block_on(run_service_loop(Some(stop_rx), wake_rx));
+            let _ = rt.block_on(run_service_loop(Some(stop_rx), wake_rx, Some(power_supervisor)));
         }
 
         let _ = status_handle.set_service_status(ServiceStatus {

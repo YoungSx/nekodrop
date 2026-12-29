@@ -172,6 +172,8 @@ struct SupervisorRuntime {
     quit_return: bool,
     resume: bool,
     shutdown: bool,
+    suspended: bool,
+    resume_after_suspend: bool,
     retained: bool,
     switch: Option<(bool, u64, Instant)>,
     version: u64,
@@ -253,6 +255,8 @@ impl SupervisorRuntime {
             quit_return: false,
             resume: false,
             shutdown: false,
+            suspended: false,
+            resume_after_suspend: false,
             retained: false,
             switch: None,
             version: 0,
@@ -446,7 +450,7 @@ impl SupervisorInner {
         .unwrap_or(6)
     }
     fn start(&mut self, restart: bool) {
-        if self.config.paused_after_quit || self.effective_mode() == NetMode::Off {
+        if self.rt.suspended || self.config.paused_after_quit || self.effective_mode() == NetMode::Off {
             return;
         }
         if self.rt.quit_return {
@@ -770,7 +774,66 @@ impl Supervisor {
     /// next tick restarts a radio that was started before that.
     pub fn woke(&self, at: Instant) {
         let mut s = self.lock();
+        if s.rt.suspended {
+            s.rt.suspended = false;
+            let resume = std::mem::take(&mut s.rt.resume_after_suspend);
+            if !s.config.card_off_bus {
+                // The proxy kept ownership through sleep. Return it to the native
+                // driver before reopening DMA rings, even after a clean stop.
+                s.rt.unclean |= s.rt.proxy_ready || s.rt.bind_attempted;
+                s.queue(Work::Return);
+                s.rt.resume = resume && !s.config.paused_after_quit
+                    && s.effective_mode().is_always_on();
+                s.note("Windows woke from sleep; restoring the native Wi-Fi driver before restarting the radio");
+            }
+            return;
+        }
         s.rt.woke = s.rt.woke.max(Some(at));
+    }
+
+    /// Complete the radio's DMA shutdown while the PCI device is still in D0.
+    /// Driver binding is deferred until resume, outside the suspend callback.
+    pub fn suspend(&self) {
+        let _gate = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let (traits, generation, epoch) = {
+            let mut s = self.lock();
+            if s.rt.shutdown || s.rt.suspended || !s.traits().quiesce_before_suspend {
+                return;
+            }
+            s.rt.suspended = true;
+            s.rt.resume_after_suspend = s.rt.wanted || s.rt.resume || s.rt.retained;
+            s.stop();
+            (s.traits(), s.rt.generation, s.rt.epoch)
+        };
+        self.log("Windows is preparing to sleep; stopping the Wi-Fi radio before the device loses power");
+        let (clean, needs_recovery) = self.stop_radio(traits, generation, epoch);
+        {
+            let mut s = self.lock();
+            // No output from the departed process can belong to the next launch.
+            s.rt.generation += 1;
+            s.rt.pending = None;
+            s.rt.stopping = false;
+            s.rt.wanted = false;
+            s.rt.retry_at = None;
+            s.rt.dma_until = None;
+            s.rt.awdl_started = false;
+            s.awdl_attached = false;
+            s.mode_changing = false;
+            if !clean || needs_recovery || s.config.card_off_bus {
+                s.config.card_off_bus = true;
+                s.rt.hold = true;
+                s.rt.resume_after_suspend = false;
+                s.state = RadioState::Error;
+                s.detail = CARD_RECOVERY_DETAIL.into();
+                self.save(&s);
+            } else {
+                s.state = RadioState::Off;
+                s.wifi.clear();
+                s.scanning = false;
+            }
+        }
+        self.log_notes();
+        self.publish();
     }
 
     pub fn state(&self) -> RadioState {

@@ -279,7 +279,7 @@ public sealed partial class Supervisor : IDisposable
         int epoch;
         lock (_lock)
         {
-            if (_cts.IsCancellationRequested || _cfg.PausedAfterQuit || (wake && _cfg.Mode == NetMode.Off)) return;
+            if (_cts.IsCancellationRequested || _suspended || _cfg.PausedAfterQuit || (wake && _cfg.Mode == NetMode.Off)) return;
             if (_quitHandBackEpoch == _wifiEpoch)
             {
                 // A quick reopen can request Wi-Fi before the native driver has finished starting.

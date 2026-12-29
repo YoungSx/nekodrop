@@ -134,6 +134,8 @@ public sealed record ChipTraits
     public bool LiveStationModeSwitch { get; init; }
     /// <summary>A running Wi-Fi scan is let finish before the radio stops (MT7921/MT7922, #54).</summary>
     public bool FinishScanBeforeStop { get; init; }
+    /// <summary>Stop the radio while the device is still powered before system sleep.</summary>
+    public bool QuiesceBeforeSuspend { get; init; }
     /// <summary>The radio receives one spatial stream, so awdld must not announce two: a peer's
     /// two-stream frames are all lost and only its slow retries arrive (MT7902, #354).</summary>
     public bool SingleStream { get; init; }

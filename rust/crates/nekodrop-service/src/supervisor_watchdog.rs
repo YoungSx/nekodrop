@@ -154,7 +154,7 @@ impl SupervisorInner {
     }
     /// Looks after the card once Windows has woken; true when that queued work.
     fn wake_up(&mut self, at: Instant) -> bool {
-        if self.rt.shutdown || self.rt.stopping {
+        if self.rt.shutdown || self.rt.stopping || self.rt.hold && self.config.card_off_bus {
             return false;
         }
         if !self.rt.wanted {
@@ -439,6 +439,11 @@ impl Supervisor {
             use RadioControlEvent::*;
             match ev {
                 Ready { channel } => {
+                    if s.config.card_off_bus && s.traits().quiesce_before_suspend {
+                        // A delayed greeting from the same output batch is not
+                        // evidence that the failed shutdown has been recovered.
+                        continue;
+                    }
                     if s.state != RadioState::On {
                         s.last_use = now
                     }
@@ -447,7 +452,7 @@ impl Supervisor {
                     s.rt.retry_at = None;
                     if s.config.card_off_bus {
                         s.config.card_off_bus = false;
-                        save = true
+                        save = true;
                     }
                     if let Some(ch) = channel {
                         s.channel = *ch
@@ -689,6 +694,9 @@ impl Supervisor {
             }
         }
         let _gate = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if self.lock().rt.suspended {
+            return;
+        }
         let before = self.snapshot();
         for output in self.hw.output() {
             let log_line = {
