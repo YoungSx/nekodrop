@@ -1711,6 +1711,47 @@ fn suspend_respects_pause_and_keeps_other_radio_backends_unchanged() {
     assert_eq!(h.state().ops, before);
 }
 
+#[cfg_attr(test, test)]
+fn sleep_resumes_the_active_manual_network_without_enabling_auto_connect() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    h.state().current = Some(WlanNetwork {
+        ssid: "Home".into(), bssid: "11:22:33:44:55:66".into(),
+        channel: 161, passphrase: Some("password".into()), ..Default::default()
+    });
+    h.state().no_auto_saved = true;
+    boot(&s, &h, t);
+    h.line("event: wifi connected");
+    s.tick(t + sec(1));
+    assert!(!s.lock().rt.known.find("Home").unwrap().auto_connect);
+    s.suspend();
+    h.state().current = None;
+    h.state().wired = true;
+    h.state().ops.clear();
+    s.woke(t + sec(50));
+    s.tick(t + sec(51));
+    s.tick(t + sec(52));
+    let launch = h.state().last_launch.clone().unwrap();
+    assert!(launch.args.iter().any(|arg| arg == "--sta-config"));
+    assert_eq!(s.snapshot()["ssid"], "Home");
+    assert!(!s.lock().rt.known.find("Home").unwrap().auto_connect);
+    assert!(s.lock().rt.resume_network.is_none());
+}
+
+#[test]
+fn sleep_does_not_join_an_idle_saved_manual_network_with_ethernet() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    h.state().wired = true;
+    h.state().no_auto_saved = true;
+    boot(&s, &h, t);
+    s.suspend();
+    assert!(s.lock().rt.resume_network.is_none());
+    s.woke(t + sec(50));
+    s.tick(t + sec(51));
+    s.tick(t + sec(52));
+    assert!(!h.state().last_launch.as_ref().unwrap().args.iter().any(|arg| arg == "--sta-config"));
+    assert!(!s.lock().rt.known.find("Home").unwrap().auto_connect);
+}
+
 #[test]
 fn delayed_ready_cannot_release_a_cleanup_hold_in_the_same_batch() {
     let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
@@ -2915,6 +2956,7 @@ fn mediatek_default_5ghz_and_auto_wifi_failure_stop() {
 }
 
 pub fn selftest() {
+    sleep_resumes_the_active_manual_network_without_enabling_auto_connect();
     mtk_suspend_stops_dma_before_sleep_and_restores_before_launch();
     failed_suspend_cleanup_survives_ready_wake_and_service_restart();
     suspend_respects_pause_and_keeps_other_radio_backends_unchanged();

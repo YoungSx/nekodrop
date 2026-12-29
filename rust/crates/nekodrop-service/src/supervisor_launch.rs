@@ -101,7 +101,16 @@ impl Supervisor {
         };
         let native = fresh && !card::bound_to_proxy(&c);
         if native {
-            let data = self.hw.native(&c);
+            let mut data = self.hw.native(&c);
+            {
+                let mut s = self.lock();
+                let previous = s.rt.resume_network.take();
+                if concurrent && !s.rt.user_off && data.current.is_none() {
+                    // Resume the association the user already had. This does not
+                    // opt saved networks into automatic connection.
+                    data.current = previous;
+                }
+            }
             let windows_private = concurrent && c.network_interface_id.zip(data.current.as_ref())
                 .is_some_and(|(id, net)| self.hw.native_private(id, net));
             let wired = data.current.is_none() && self.hw.wired();

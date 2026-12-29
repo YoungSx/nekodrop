@@ -37,6 +37,7 @@ public sealed partial class Supervisor
     IntPtr _powerNotifyHandle;
     long _powerResumeTicks;
     bool _suspended, _resumeAfterSuspend;
+    Wlan.Network? _resumeNetwork;
 
     void RegisterPowerNotification()
     {
@@ -103,6 +104,11 @@ public sealed partial class Supervisor
             if (suspended)
             {
                 Stop("Windows woke from sleep; restoring the native Wi-Fi driver", giveBack: true, background: false, resetCard: true);
+                lock (_lock)
+                {
+                    if (resume && !_userOff) _net = _resumeNetwork;
+                    _resumeNetwork = null;
+                }
                 if (resume && !_cfg.CardOffBus && State == RadioState.Off) Start("resuming after sleep");
                 return 0;
             }
@@ -122,6 +128,8 @@ public sealed partial class Supervisor
         {
             if (_cts.IsCancellationRequested || _suspended) return;
             _resumeAfterSuspend = _wanted || _stationRetained;
+            _resumeNetwork = _wifi == "connected" && !_userOff
+                && EffectiveMode() == NetMode.Concurrent ? _net : null;
             _suspended = true;
             _wanted = false;
             ++_wifiEpoch;
