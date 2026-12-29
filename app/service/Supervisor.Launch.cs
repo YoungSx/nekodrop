@@ -652,6 +652,8 @@ public sealed partial class Supervisor
 
     bool KillDaemons(bool suspend = false)
     {
+        bool hadRadio;
+        lock (_lock) hadRadio = _radio is not null;
         lock (_lock)
             if (_suspendRadioRetained)
             {
@@ -741,7 +743,7 @@ public sealed partial class Supervisor
         // which throws on a disposed Process and would end the watchdog for good.
         lock (_lock)
         {
-            _radioCleanupVerified = clean;
+            if (hadRadio) _radioCleanupVerified = clean;
             _awdld = _radio = null;
         }
         return clean;
