@@ -53,6 +53,7 @@
 #include "mtk_dev.h"
 #include "mtk_sniffer.h"
 #include "mtk_station.h"
+#include "mtk_scan.h"
 #include "pipe_server.h"
 #include "plat.h"
 #include "radio_link.h"
@@ -639,11 +640,12 @@ int main(int argc, char **argv) {
   std::map<std::string, BssSeen> bss_map;
 
   struct Scan {
-    bool active = false, ps_done = false, background = false, home = false;
+    bool active = false, background = false;
+    mtk::ScanVisit visit = mtk::ScanVisit::Start;
     bool calibration_bypassed = false;
     std::vector<uint8_t> channels, ssid;
     size_t next = 0;
-    unsigned visits = 0, home_visits = 0;
+    unsigned visits = 0, home_visits = 0, station_visits = 0;
     Clock::time_point until{}, started{};
     uint64_t frames = 0, beacons = 0, mgmt = 0, ctrl = 0, data = 0;
     std::map<uint8_t, std::pair<uint64_t, uint64_t>> heard;
@@ -798,104 +800,6 @@ int main(int argc, char **argv) {
     return restored && sniffer_stopped;
   };
 
-  auto scan_step = [&]() -> bool {
-    const auto now = Clock::now();
-    // A 9.6 s uninterrupted scan expired the AWDL peer in under 3 s, and
-    // cut active uploads in both directions (#54, #56). Yield background scans
-    // for 15 s after AWDL data or while an active peer sync is fresh (#66, #87).
-    const uint64_t t = now_us();
-    if (scan.background && (scan.next == 0 || scan.home) &&
-        ((last_awdl_data_us && t - last_awdl_data_us < 15000000u) || peers.any_fresh(t) ||
-         (follow_phone && station_on_air() && last_awdl_rx_us && t - last_awdl_rx_us < 15000000u))) {
-      if (finish_scan()) {
-        log_line("scan: yielded to AirDrop traffic");
-        log_line("event: scan-interrupted air-drop");
-      } else {
-        log_line("event: scan-interrupted retune");
-      }
-      return true;
-    }
-    if (!scan.ps_done) {
-      const bool running = sta && sta->state() == WifiStation::State::Running;
-      if (station_on_air() && running && dev.channel() == sta_dev->channel()) {
-        if (!ps_asked) {
-          sta_dev->send_null(true);
-          ps_asked = true;
-          ps_at = now;
-          return true;
-        }
-        if (sta_dev->null_pending() && now - ps_at < std::chrono::milliseconds(8)) return false;
-      }
-      ps_asked = false;
-      scan.ps_done = true;
-      if (sta_dev) sta_dev->on_channel(false);
-    }
-    if (scan.until != Clock::time_point{} && now < scan.until) return false;
-    if (scan.next >= scan.channels.size()) {
-      if (!finish_scan()) {
-        log_line("event: scan-interrupted retune");
-        return true;
-      }
-      std::string heard;
-      for (const auto &[ch, c] : scan.heard) {
-        heard += " " + std::to_string(ch) + ":" + std::to_string(c.first) + "/" +
-                 std::to_string(c.second);
-      }
-      log_fmt("scan: %llu frames (%llu mgmt, %llu ctrl, %llu data), %llu beacons or probe responses, %u AWDL home visits (channel:frames/beacons%s)",
-              static_cast<unsigned long long>(scan.frames),
-              static_cast<unsigned long long>(scan.mgmt),
-              static_cast<unsigned long long>(scan.ctrl),
-              static_cast<unsigned long long>(scan.data),
-              static_cast<unsigned long long>(scan.beacons), scan.home_visits, heard.c_str());
-      unsigned n = 0;
-      for (const auto &[bssid, b] : bss_map) {
-        if (b.seen < scan.started || b.ssid.empty()) continue;
-        std::string hex;
-        char h[3];
-        for (unsigned char c : b.ssid) {
-          std::snprintf(h, sizeof(h), "%02x", c);
-          hex += h;
-        }
-        log_fmt("event: bss %s %u %d %s %s", bssid.c_str(), b.channel, b.dbm, b.security.c_str(),
-                hex.c_str());
-        n++;
-      }
-      log_fmt("event: scan-done %u", n);
-      return true;
-    }
-    // Give queued AWDL TX and the peer's sync frames a chance at least every
-    // three scan channels. Keep the normal active/passive dwell per channel.
-    if (!scan.home && scan.visits >= 3) {
-      if (!restore_awdl_channel()) {
-        set_sniffer(false);
-        scan.active = false;
-        log_line("event: scan-interrupted retune");
-        return true;
-      }
-      scan.visits = 0;
-      scan.home_visits++;
-      scan.home = true;
-      scan.until = Clock::now() + std::chrono::milliseconds(200);
-      return true;
-    }
-    scan.home = false;
-    scan.visits++;
-    const uint8_t ch = scan.channels[scan.next++];
-    dev.kick_tx();
-    scan.calibration_bypassed = true;
-    if (!dev.set_channel(ch, 20, mtk::CH_SWITCH_SCAN_BYPASS_DPD)) {
-      log_fmt("scan: could not tune to channel %u; ending the scan", ch);
-      move_failed = true;
-      finish_scan();
-      log_line("event: scan-interrupted retune");
-      return true;
-    }
-    const bool radar = ch >= 52 && ch <= 144;
-    if (!radar) send_probe(ch);
-    scan.until = Clock::now() + std::chrono::milliseconds(radar ? 250 : 150);
-    return true;
-  };
-
   auto set_alt = [&](uint8_t ch) {
     if (ch == alt_ch) return;
     alt_ch = ch;
@@ -967,7 +871,7 @@ int main(int argc, char **argv) {
     }
   };
 
-  auto move_to = [&](uint8_t want, unsigned w) -> bool {
+  auto move_to = [&](uint8_t want, unsigned w, uint8_t flags = 0) -> bool {
     const uint8_t at = dev.channel();
     const bool at_router = station_on_air() && at == sta_dev->channel();
     const uint64_t t = now_us();
@@ -976,22 +880,23 @@ int main(int argc, char **argv) {
       if (at_router) here_us += t - here_last_us;
     }
     here_last_us = t;
-    if (want == at && w == dev.width_mhz() && !move_failed) {
+    if (want == at && w == dev.width_mhz() && !move_failed &&
+        (!scan.calibration_bypassed || flags != 0)) {
       // A missing sniffer acknowledgement is not proof of an off-channel
       // radio. Keep the router TX queue independent of the retry budget.
-      if (follow_phone && ps_asked && at_router) {
+      if (follow_phone && ps_asked && at_router && flags == 0) {
         /* Told the AP we sleep, but stay after all. */
         ps_asked = false;
         sta_dev->send_null(false);
       }
-      if (sta_dev) sta_dev->on_channel(at_router);
+      if (sta_dev) sta_dev->on_channel(at_router && flags == 0);
       return false;
     }
     if (move_failed && Clock::now() < move_retry_at) {
       return false;
     }
     const bool running = sta && sta->state() == WifiStation::State::Running;
-    if (want != at && at_router && sta_dev->associated() && running) {
+    if ((want != at || flags != 0) && at_router && sta_dev->associated() && running) {
       if (!ps_asked) {
         sta_dev->send_null(true);
         ps_asked = true;
@@ -1008,7 +913,7 @@ int main(int argc, char **argv) {
     if (sta_dev) sta_dev->on_channel(false);
     dev.kick_tx();
     const auto t0 = Clock::now();
-    const bool ok = dev.set_channel(want, w);
+    const bool ok = dev.set_channel(want, w, flags);
     const uint64_t us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
     moves++;
@@ -1023,14 +928,14 @@ int main(int argc, char **argv) {
     if (ok) {
       move_failed = false;
       move_retry_at = {};
-      scan.calibration_bypassed = false;
+      scan.calibration_bypassed = flags != 0;
     } else {
       move_failed = true;
       /* From the second channel straight back to AWDL's. */
       move_retry_at =
           Clock::now() + std::chrono::milliseconds(second_failed ? 0 : 1000);
     }
-    const bool to_router = ok && station_on_air() && want == sta_dev->channel();
+    const bool to_router = ok && flags == 0 && station_on_air() && want == sta_dev->channel();
     if (to_router) {
       const bool wake = sta_dev->associated() && running && want != awdl_channel;
       /* The wake frame first, so the AP starts on what it buffered behind our held frames. */
@@ -1038,6 +943,99 @@ int main(int argc, char **argv) {
       sta_dev->on_channel(true);
       if (wake && !follow_phone) sta_dev->send_null(false);
     }
+    return true;
+  };
+
+  auto scan_step = [&]() -> bool {
+    const auto now = Clock::now();
+    // A 9.6 s uninterrupted scan expired the AWDL peer in under 3 s, and
+    // cut active uploads in both directions (#54, #56). Yield background scans
+    // for 15 s after AWDL data or while an active peer sync is fresh (#66, #87).
+    const uint64_t t = now_us();
+    if (scan.background && (scan.next == 0 || scan.visit == mtk::ScanVisit::Awdl ||
+                            scan.visit == mtk::ScanVisit::Station) &&
+        ((last_awdl_data_us && t - last_awdl_data_us < 15000000u) || peers.any_fresh(t) ||
+         (follow_phone && station_on_air() && last_awdl_rx_us && t - last_awdl_rx_us < 15000000u))) {
+      const bool moved = move_to(awdl_channel, awdl_channel <= 14 ? 20u : width);
+      if (!move_failed && (dev.channel() != awdl_channel || scan.calibration_bypassed))
+        return moved;
+      if (finish_scan()) {
+        log_line("scan: yielded to AirDrop traffic");
+        log_line("event: scan-interrupted air-drop");
+      } else {
+        log_line("event: scan-interrupted retune");
+      }
+      return true;
+    }
+    if (scan.until != Clock::time_point{} && now < scan.until) return false;
+    const bool running = station_on_air() && sta->state() == WifiStation::State::Running;
+    const auto visit = mtk::next_scan_visit(scan.visit, running, scan.next == 0,
+                                           scan.next >= scan.channels.size(), scan.visits);
+    if (visit == mtk::ScanVisit::Done) {
+      const bool moved = move_to(awdl_channel, awdl_channel <= 14 ? 20u : width);
+      if (!move_failed && (dev.channel() != awdl_channel || scan.calibration_bypassed))
+        return moved;
+      if (!finish_scan()) {
+        log_line("event: scan-interrupted retune");
+        return true;
+      }
+      std::string heard;
+      for (const auto &[ch, c] : scan.heard) {
+        heard += " " + std::to_string(ch) + ":" + std::to_string(c.first) + "/" +
+                 std::to_string(c.second);
+      }
+      log_fmt("scan: %llu frames (%llu mgmt, %llu ctrl, %llu data), %llu beacons or probe responses, %u AWDL home visits, %u router visits (channel:frames/beacons%s)",
+              static_cast<unsigned long long>(scan.frames),
+              static_cast<unsigned long long>(scan.mgmt),
+              static_cast<unsigned long long>(scan.ctrl),
+              static_cast<unsigned long long>(scan.data),
+              static_cast<unsigned long long>(scan.beacons), scan.home_visits, scan.station_visits,
+              heard.c_str());
+      unsigned n = 0;
+      for (const auto &[bssid, b] : bss_map) {
+        if (b.seen < scan.started || b.ssid.empty()) continue;
+        std::string hex;
+        char h[3];
+        for (unsigned char c : b.ssid) {
+          std::snprintf(h, sizeof(h), "%02x", c);
+          hex += h;
+        }
+        log_fmt("event: bss %s %u %d %s %s", bssid.c_str(), b.channel, b.dbm, b.security.c_str(),
+                hex.c_str());
+        n++;
+      }
+      log_fmt("event: scan-done %u", n);
+      return true;
+    }
+    const bool router = visit == mtk::ScanVisit::Station;
+    const bool awdl = visit == mtk::ScanVisit::Awdl;
+    const uint8_t ch = router ? sta_dev->channel() : awdl ? awdl_channel : scan.channels[scan.next];
+    const unsigned w = router ? sta_dev->width() : awdl ? (awdl_channel <= 14 ? 20u : width) : 20u;
+    const bool moved = move_to(ch, w, router || awdl ? 0 : mtk::CH_SWITCH_SCAN_BYPASS_DPD);
+    if (move_failed) {
+      finish_scan();
+      log_line("event: scan-interrupted retune");
+      return true;
+    }
+    if (dev.channel() != ch || dev.width_mhz() != w ||
+        ((router || awdl) && scan.calibration_bypassed)) return moved;
+    scan.visit = visit;
+    if (awdl) {
+      scan.visits = 0;
+      scan.home_visits++;
+      scan.until = Clock::now() + std::chrono::milliseconds(200);
+      return true;
+    }
+    if (router) {
+      scan.station_visits++;
+      scan.until = Clock::now() + std::chrono::milliseconds(100);
+      return true;
+    }
+    scan.visits++;
+    scan.next++;
+    const bool radar = ch >= 52 && ch <= 144;
+    if (!radar) send_probe(ch);
+    scan.until = Clock::now() + std::chrono::milliseconds(radar ? 250 : 150);
     return true;
   };
 
@@ -1249,7 +1247,9 @@ int main(int argc, char **argv) {
     std::vector<uint8_t> qos_buf;
 
     /* Send AWDL TX on its own channel, including the scan's home windows. */
-    const bool on_awdl_ch = !move_failed && dev.channel() == awdl_channel && (!scan.active || scan.home);
+    const bool on_awdl_ch = !move_failed && dev.channel() == awdl_channel &&
+                            (!scan.active || scan.visit == mtk::ScanVisit::Awdl ||
+                             scan.visit == mtk::ScanVisit::Station);
     /* On the second channel while the phone is there too. The card comes 2 ms early. */
     const bool on_alt_ch = alt_ch && !on_awdl_ch && !move_failed && !scan.active &&
                            dev.channel() == alt_ch &&

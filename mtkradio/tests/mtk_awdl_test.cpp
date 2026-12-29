@@ -5,6 +5,7 @@
 #include "coex_plan.h"
 #include "mtk_caps.h"
 #include "mtk_sniffer.h"
+#include "mtk_scan.h"
 #include "rx_ba_reorder.h"
 
 #include <array>
@@ -984,7 +985,44 @@ void test_connac2_rx_deadlines() {
   assert(output.size() == 7 && output.back() == 4 && r.late() == 1);
 }
 
+void test_scan_keeps_the_connected_router_serviced() {
+  using V = mtk::ScanVisit;
+  for (bool connected : {false, true}) {
+    V previous = V::Start;
+    unsigned probes = 0, since_awdl = 0, router_visits = 0, awdl_visits = 0;
+    unsigned away_ms = 0, longest_away_ms = 0;
+    for (unsigned steps = 0; steps < 100; ++steps) {
+      const auto next = mtk::next_scan_visit(previous, connected, probes == 0, probes == 25,
+                                            since_awdl);
+      if (next == V::Done) break;
+      if (connected && previous == V::Probe) assert(next == V::Station);
+      if (next == V::Probe) {
+        ++probes;
+        ++since_awdl;
+        away_ms += 250; // Worst passive dwell; HTTPS must not wait for the whole scan.
+      } else if (next == V::Station) {
+        ++router_visits;
+        if (away_ms > longest_away_ms) longest_away_ms = away_ms;
+        away_ms = 0;
+      } else {
+        ++awdl_visits;
+        since_awdl = 0;
+        away_ms += 200;
+      }
+      previous = next;
+    }
+    assert(probes == 25 && awdl_visits == 8);
+    assert(router_visits == (connected ? 26u : 0u));
+    if (connected) assert(longest_away_ms <= 450);
+  }
+  // Losing the association during a router visit still completes the scan.
+  assert(mtk::next_scan_visit(V::Station, false, false, false, 2) == V::Probe);
+  assert(mtk::next_scan_visit(V::Probe, false, false, true, 1) == V::Done);
+  assert(mtk::next_scan_visit(V::Start, true, true, true, 0) == V::Done);
+}
+
 int main() {
+  test_scan_keeps_the_connected_router_serviced();
   test_connac2_rx_deadlines();
   test_scoped_sniffer();
   test_pending_addba_matching_and_dup_reject();
