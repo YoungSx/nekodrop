@@ -11,7 +11,7 @@ public sealed partial class Supervisor
     void Say(string line)
     {
         Log?.Invoke(line);
-        ServiceLogger.Enqueue(line);
+        _logSink(line);
     }
 
     static void FlushLogs() => ServiceLogger.Flush();

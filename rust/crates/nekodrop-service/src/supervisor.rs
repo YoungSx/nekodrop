@@ -153,6 +153,8 @@ pub trait HardwareBackend: Send + Sync {
     ) -> Result<()>;
     fn stop(&self, traits: ChipTraits, awdl_only: bool) -> bool;
     fn suspend(&self, traits: ChipTraits) -> bool { self.stop(traits, false) }
+    /// Prevent ordinary stop from killing a radio whose suspend cleanup is unknown.
+    fn retain_radio(&self) {}
     fn command(&self, line: &str);
     fn alive(&self, radio: bool) -> bool;
     fn output(&self) -> Vec<Output>;
@@ -816,7 +818,6 @@ impl Supervisor {
     /// Complete the radio's DMA shutdown while the PCI device is still in D0.
     /// Driver binding is deferred until resume, outside the suspend callback.
     pub fn suspend(&self) {
-        let _gate = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         let (traits, generation, epoch) = {
             let mut s = self.lock();
             if s.rt.shutdown || s.rt.suspended || !s.traits().quiesce_before_suspend {
@@ -828,11 +829,30 @@ impl Supervisor {
                 s.wifi == "connected" && !s.rt.user_off
                     && s.effective_mode() == NetMode::Concurrent
             });
-            s.stop();
+            // Cancel even a launch blocked in firmware preparation or SetupAPI.
+            // stop() may early-return; cancellation must not depend on its state.
+            s.queue(Work::Return);
+            s.rt.pending = None;
             (s.traits(), s.rt.generation, s.rt.epoch)
         };
         self.log("Windows is preparing to sleep; stopping the Wi-Fi radio before the device loses power");
-        let (clean, needs_recovery) = self.stop_radio_inner(traits, generation, epoch, true);
+        // Never wait behind a long-running launch in the SCM power callback.
+        let gate = match self.worker.try_lock() {
+            Ok(gate) => Some(gate),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let (clean, needs_recovery) = if gate.is_some() {
+            self.stop_radio_inner(traits, generation, epoch, true)
+        } else {
+            let s = self.lock();
+            // Binding is marked under the same lock as cancellation. A launch
+            // still preparing firmware cannot take a native card after this.
+            let taken = s.rt.proxy_ready || s.rt.bind_attempted;
+            drop(s);
+            if taken { self.hw.retain_radio(); }
+            (!taken, taken)
+        };
         {
             let mut s = self.lock();
             // No output from the departed process can belong to the next launch.

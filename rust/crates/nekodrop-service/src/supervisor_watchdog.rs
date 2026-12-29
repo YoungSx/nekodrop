@@ -154,7 +154,8 @@ impl SupervisorInner {
     }
     /// Looks after the card once Windows has woken; true when that queued work.
     fn wake_up(&mut self, at: Instant) -> bool {
-        if self.rt.shutdown || self.rt.stopping || self.rt.hold && self.config.card_off_bus {
+        if self.rt.shutdown || self.rt.stopping
+            || self.rt.hold && self.config.card_off_bus && self.traits().quiesce_before_suspend {
             return false;
         }
         if !self.rt.wanted {

@@ -37,6 +37,8 @@ public sealed partial class Supervisor
     IntPtr _powerNotifyHandle;
     long _powerResumeTicks;
     bool _suspended, _resumeAfterSuspend;
+    // Keep the radio and its AWDL pipe client paired until DMA shutdown is proven.
+    bool _suspendRadioRetained, _cardTakeAttempted;
     Wlan.Network? _resumeNetwork;
 
     void RegisterPowerNotification()
@@ -87,30 +89,69 @@ public sealed partial class Supervisor
 
     uint OnPowerEvent(IntPtr context, uint type, IntPtr setting)
     {
+        // No managed exception may cross the native power-notification boundary.
+        try { HandlePowerEvent(type); }
+        catch (Exception e) { PowerEventFailed(e); }
+        return 0;
+    }
+
+    void PowerEventFailed(Exception e)
+    {
+        try
+        {
+            if (Chip.Traits.QuiesceBeforeSuspend) HoldSuspendRecovery();
+            Say("power: suspend/resume failed: " + e.Message);
+            Publish();
+        }
+        catch (Exception) { } // Includes errors from log/state subscribers and persistence.
+    }
+
+    void HoldSuspendRecovery()
+    {
+        lock (_lock)
+        {
+            _suspendRadioRetained = true;
+            _cfg.CardOffBus = _holdFirmwareRetry = true;
+            _resumeAfterSuspend = _wanted = false;
+            _resumeNetwork = null;
+            State = RadioState.Error;
+            _detail = "Wi-Fi radio cleanup could not be verified; driver switching remains paused.";
+            SaveConfig();
+        }
+    }
+
+    void HandlePowerEvent(uint type)
+    {
         if (type == PbtApmSuspend && Chip.Traits.QuiesceBeforeSuspend)
         {
             SuspendRadio();
         }
         if (type == PbtApmResumeAutomatic)
         {
-            bool suspended, resume;
+            bool suspended, resume, taken;
+            int epoch;
+            Wlan.Network? network;
             lock (_lock)
             {
                 suspended = _suspended;
                 resume = _suspended && _resumeAfterSuspend && !_cfg.CardOffBus
                     && !_cfg.PausedAfterQuit && EffectiveMode() == NetMode.Concurrent;
+                taken = _cardTakeAttempted || _radio is not null;
+                epoch = _wifiEpoch;
+                network = _resumeNetwork;
+                _resumeNetwork = null;
                 _suspended = _resumeAfterSuspend = false;
             }
             if (suspended)
             {
-                Stop("Windows woke from sleep; restoring the native Wi-Fi driver", giveBack: true, background: false, resetCard: true);
-                lock (_lock)
+                // Driver restore can wait behind a cancelled launch. Keep it off
+                // the native callback and do not disturb a native idle adapter.
+                _ = Task.Run(() =>
                 {
-                    if (resume && !_userOff) _net = _resumeNetwork;
-                    _resumeNetwork = null;
-                }
-                if (resume && !_cfg.CardOffBus && State == RadioState.Off) Start("resuming after sleep");
-                return 0;
+                    try { ResumeRadio(resume, taken, epoch, network); }
+                    catch (Exception e) { PowerEventFailed(e); }
+                });
+                return;
             }
             Volatile.Write(ref _powerResumeTicks, DateTime.UtcNow.Ticks);
             if (_wakeSignal.CurrentCount == 0)
@@ -119,7 +160,18 @@ public sealed partial class Supervisor
                 catch (SemaphoreFullException) { }
             }
         }
-        return 0;
+    }
+
+    void ResumeRadio(bool resume, bool taken, int epoch, Wlan.Network? network)
+    {
+        if (taken)
+            Stop("Windows woke from sleep; restoring the native Wi-Fi driver", giveBack: true, background: false, resetCard: true, expectedEpoch: epoch);
+        lock (_lock)
+        {
+            if (_suspended || _wifiEpoch != epoch + (taken ? 1 : 0)) return;
+            if (resume && !_userOff) _net = network;
+            if (resume && !_cfg.CardOffBus && State == RadioState.Off) Start("resuming after sleep");
+        }
     }
 
     void SuspendRadio()
@@ -138,20 +190,22 @@ public sealed partial class Supervisor
             _queuedStart = _stoppingEpoch = _stationModeEpoch = -1;
             _stationRetained = false;
         }
-        _launchGate.Wait();
+        if (!_launchGate.Wait(0))
+        {
+            bool taken;
+            lock (_lock) taken = _cardTakeAttempted || _radio is not null;
+            if (taken) HoldSuspendRecovery();
+            else lock (_lock) State = RadioState.Off;
+            Publish();
+            return;
+        }
         try
         {
             Say("Windows is preparing to sleep; stopping the Wi-Fi radio before the device loses power");
             var clean = KillDaemons(suspend: true);
             lock (_lock)
             {
-                if (!clean)
-                {
-                    _cfg.CardOffBus = _holdFirmwareRetry = true;
-                    _resumeAfterSuspend = false;
-                    _cfg.Save();
-                    State = RadioState.Error;
-                }
+                if (!clean) HoldSuspendRecovery();
                 else State = RadioState.Off;
                 _wifi = "";
             }
