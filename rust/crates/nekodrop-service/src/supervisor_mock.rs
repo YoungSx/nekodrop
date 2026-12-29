@@ -368,6 +368,62 @@ fn boot(s: &Supervisor, h: &MockHardwareBackend, t: Instant) {
     assert_eq!(s.snapshot()["radio"], "on")
 }
 #[test]
+fn mt7921_concurrent_uses_the_normal_mode_and_returns_the_adapter() {
+    let id = r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00\TEST";
+    for (router, awdl) in [(44, 44), (161, 149)] {
+        let profile = crate::card_catalog::match_active(id).unwrap();
+        let h = Arc::new(MockHardwareBackend::with_profile(profile));
+        h.state().current = Some(WlanNetwork {
+            ssid: "Home".into(), channel: router, passphrase: Some("password".into()),
+            ..Default::default()
+        });
+        let cfg = ServiceConfig {
+            mode: NetMode::OnDemand, pin_channel: awdl, country: "CN".into(),
+            ..Default::default()
+        };
+        let s = Supervisor::with_backend(cfg, &RadioPluginHost::default(), h.clone());
+        let t = Instant::now();
+        s.boot();
+        s.tick(t);
+        assert!(!h.state().proxy);
+        assert_eq!(s.snapshot()["concurrentSupported"], true);
+        s.dispatch(1, &json!({"do":"mode","mode":"concurrent"}), t + sec(1));
+        s.tick(t + sec(2));
+        h.line(&format!("ready on channel {awdl}"));
+        h.line("event: wifi connected");
+        s.tick(t + sec(3));
+        assert_eq!(s.snapshot()["effectiveMode"], "concurrent");
+        assert_eq!(s.snapshot()["wifi"], "connected");
+        let launch = h.state().last_launch.clone().unwrap();
+        assert_eq!(launch.args[0], awdl.to_string());
+        assert!(launch.args.iter().any(|arg| arg == "--sta-config"));
+        s.dispatch(1, &json!({"do":"mode","mode":"ondemand"}), t + sec(4));
+        s.tick(t + sec(5));
+        assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+        assert!(!h.state().proxy);
+        assert!(s.lock().rt.vendor_returned);
+    }
+}
+
+#[test]
+fn mt7921_concurrent_keeps_windows_on_an_unsupported_network() {
+    let profile = crate::card_catalog::match_active(
+        r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00\TEST",
+    ).unwrap();
+    let h = Arc::new(MockHardwareBackend::with_profile(profile));
+    h.state().current = Some(WlanNetwork {
+        ssid: "Campus".into(), channel: 44, security: "WPA2-Enterprise".into(),
+        ..Default::default()
+    });
+    let s = Supervisor::with_backend(ServiceConfig::default(), &RadioPluginHost::default(), h.clone());
+    s.boot();
+    s.tick(Instant::now());
+    assert_eq!(s.snapshot()["concurrentFallback"], "enterprise");
+    assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+    assert!(!h.state().proxy);
+}
+
+#[test]
 fn only_concurrent_be200_and_be201_disable_awdl_rotation() {
     use crate::card_catalog::match_active;
     for (id, fixed) in [

@@ -134,11 +134,8 @@ public static class CardCatalog
     static readonly AdapterCapabilities Rtl8821UsbCaps = new(false, false, false, 0, SupportsHotMacRotation: false);
     static readonly AdapterCapabilities Rtl8851UsbCaps = new(false, false, false, 0, SupportsHotMacRotation: false);
     static readonly string[] MediaTekProviders = ["MediaTek"];
-    /* Same Connac2 / mt7921 family as MT7902: 2.4 GHz ACKed TX is unverified on
-     * MT7922, so Concurrent Wi-Fi stays 5 GHz only. MT7921 (7961 / RZ608) runs
-     * On-Demand only until verified safe across Windows reboots (#72): Windows
-     * keeps the vendor driver at boot and when idle, and Dispose() always hands
-     * the card back on shutdown. */
+    // 5 GHz stations only. Other MT7921 revisions and the RZ608 stay on demand (#72).
+    const string Mt7921ConcurrentId = @"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00";
     static readonly AdapterCapabilities MtkRadioCaps = new(true, false, false, 0x100000, StationOn24GHz: false);
     static readonly AdapterCapabilities MtkRadioOnDemandCaps = new(false, false, false, 0x100000, StationOn24GHz: false);
     static readonly string[] MtkRadioProviders = ["MediaTek", "AMD"];
@@ -417,7 +414,8 @@ public static class CardCatalog
                     : Wcn7850Unverified;
             }
             if (AllProfiles.FirstOrDefault(profile => profile.Bus == bus && profile.VendorId == vendor && profile.DeviceId == device) is { } builtin)
-                return builtin;
+                return MatchesPrefixId(instanceId, Mt7921ConcurrentId)
+                    ? builtin with { Capabilities = MtkRadioCaps } : builtin;
         }
         return RadioPluginHost.FindProfile(instanceId);
     }
@@ -533,7 +531,8 @@ public static class CardCatalog
         var chip = m.Chip == ChipKind.Mt7902 && d is "7925" or "0717" ? ChipKind.Mt7925
                  : m.Chip == ChipKind.Mt7902 && d is "7927" or "6639" or "0738" ? ChipKind.Mt7927 : m.Chip;
         var caps = chip == ChipKind.Mt7927 ? Mt7927Caps
-                 : chip == ChipKind.Mt792x && d is "7961" or "0608" ? MtkRadioOnDemandCaps
+                 : chip == ChipKind.Mt792x && (d is "7961" or "0608") &&
+                   !MatchesPrefixId(instanceOrHardwareId, Mt7921ConcurrentId) ? MtkRadioOnDemandCaps
                  : m.Capabilities;
         var vendorName = m.VendorName != "" ? m.VendorName : v switch { "8086" => "Intel", "14C3" => "MediaTek", "17CB" => "Qualcomm", _ => "Realtek" };
         var (inf, service) = bus == UsbBus ? (UsbProxyInf, UsbProxyService) : (ProxyInf, ProxyService);
@@ -1154,7 +1153,16 @@ public static class CardCatalog
               "Supervisor radio line normalization");
 
         // Built-in MediaTek MT7922 / MT7921 / MT7920: active, MtkRadio backend, 1 MiB BAR.
-        // MT7922 keeps Concurrent (5 GHz only); MT7921 (7961/0608) is forced to OnDemand (#72).
+        foreach (var (id, expected) in new[] {
+            (Mt7921ConcurrentId, true), (Mt7921ConcurrentId.ToLowerInvariant() + @"\4&1", true),
+            (Mt7921ConcurrentId + "0", false), (Mt7921ConcurrentId.Replace("REV_00", "REV_01"), false),
+            (Mt7921ConcurrentId.Replace("46801A3B", "46821A3B"), false),
+            (Mt7921ConcurrentId.Replace("7961", "0608"), false), (@"PCI\VEN_14C3&DEV_7961", false) })
+        {
+            var caps = expected ? MtkRadioCaps : MtkRadioOnDemandCaps;
+            Check(MatchActive(id)?.Capabilities == caps && ManualProfile(id, "mt7922")?.Capabilities == caps,
+                  $"MT7921 board capabilities for {id}");
+        }
         foreach (var (dev, family, concurrent) in new[] { ("0616", "MT7922 (RZ616)", true), ("7922", "MT7922", true),
                                                           ("7920", "MT7920", true), ("7961", "MT7921", false), ("0608", "MT7921 (RZ608)", false) })
         {

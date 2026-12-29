@@ -397,6 +397,9 @@ fn is_rtl_composite_non_wlan_function(instance_id: &str) -> bool {
     function_id.len() == 2 && function_id != "02"
 }
 
+// Other MT7921 revisions and the RZ608 keep the on-demand fallback (#72).
+const MT7921_CONCURRENT_ID: &str = r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00";
+
 fn matches_prefix_id(instance_id: &str, prefix: &str) -> bool {
     let bytes = instance_id.as_bytes();
     let pbytes = prefix.as_bytes();
@@ -1053,10 +1056,13 @@ pub fn classify_instance_id_with_plugins(
             }
             return Some(qca_wcn7850_unverified_profile());
         }
-        if let Some(builtin) = builtin_profiles()
+        if let Some(mut builtin) = builtin_profiles()
             .into_iter()
             .find(|p| p.bus == bus && p.vendor_id == vendor && p.device_id == device)
         {
+            if matches_prefix_id(instance_id, MT7921_CONCURRENT_ID) {
+                builtin.capabilities = AdapterCapabilities::MTK_CONCURRENT;
+            }
             return Some(builtin);
         }
         if let Some(plugin) = plugin_profiles.iter().find(|p| {
@@ -1301,7 +1307,9 @@ pub fn manual_profile(instance_or_hw_id: &str, model_key: &str) -> Option<Adapte
     };
     let caps = if chip == ChipKind::Mt7927 {
         AdapterCapabilities::MT7927
-    } else if chip == ChipKind::Mt792x && matches!(d.as_str(), "7961" | "0608") {
+    } else if chip == ChipKind::Mt792x && matches!(d.as_str(), "7961" | "0608")
+        && !matches_prefix_id(instance_or_hw_id, MT7921_CONCURRENT_ID)
+    {
         AdapterCapabilities::MTK_ONDEMAND
     } else {
         m.capabilities
@@ -1361,6 +1369,32 @@ pub fn is_vendor_provider_match(profile: &AdapterProfile, provider: &str) -> boo
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn mt7921_station_requires_the_tested_board_and_revision() {
+        let id = r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00";
+        for target in [id.to_owned(), format!(r"{}\4&1", id.to_ascii_lowercase())] {
+            for profile in [match_active(&target), manual_profile(&target, "mt7922")] {
+                let caps = profile.unwrap().capabilities;
+                assert_eq!(caps, AdapterCapabilities::MTK_CONCURRENT);
+                assert!(!caps.station_on_24ghz);
+                assert_eq!(effective_mode(NetMode::Concurrent, &caps), NetMode::Concurrent);
+                assert_eq!(effective_mode(NetMode::OnDemand, &caps), NetMode::OnDemand);
+            }
+        }
+        for other in [
+            r"PCI\VEN_14C3&DEV_7961",
+            r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B",
+            r"PCI\VEN_14C3&DEV_7961&SUBSYS_46821A3B&REV_00",
+            r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_01",
+            r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_000",
+            r"PCI\VEN_14C3&DEV_0608&SUBSYS_46801A3B&REV_00",
+        ] {
+            for profile in [match_active(other), manual_profile(other, "mt7922")] {
+                assert_eq!(profile.unwrap().capabilities, AdapterCapabilities::MTK_ONDEMAND, "{other}");
+            }
+        }
+    }
 
     #[test]
     fn rtl8821ce_is_an_active_on_demand_profile() {
@@ -1752,7 +1786,7 @@ mod tests {
         let m7920 = manual_profile(r"PCI\VEN_14C3&DEV_7920", "mt7922").unwrap();
         assert_eq!(m7920.capabilities, AdapterCapabilities::MTK_CONCURRENT);
 
-        // MT7921 on-demand downgrade when chosen via mt7922 model
+        // A bare MT7921 ID still falls back to on-demand when chosen via mt7922.
         let m7961 = manual_profile(r"PCI\VEN_14C3&DEV_7961", "mt7922").unwrap();
         assert_eq!(m7961.chip, ChipKind::Mt792x);
         assert_eq!(m7961.capabilities, AdapterCapabilities::MTK_ONDEMAND);
