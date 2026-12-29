@@ -40,6 +40,8 @@ struct Sim {
     on_find: Option<Box<dyn FnOnce() + Send>>,
     on_firmware: Option<Box<dyn FnOnce() + Send>>,
     on_bind: Option<Box<dyn FnOnce() + Send>>,
+    on_radio: Option<Box<dyn FnOnce() + Send>>,
+    fail_radio: bool,
     instance_id: Option<String>,
     native_inf: Option<String>,
     manual_instances: HashMap<String, String>,
@@ -338,12 +340,16 @@ impl HardwareBackend for MockHardwareBackend {
     }
     fn radio(&self, launch: RadioLaunch, g: u64) -> Result<()> {
         self.record("radio");
+        let on_radio = self.state().on_radio.take();
+        if let Some(on_radio) = on_radio { on_radio(); }
         let mut m = self.state();
+        if std::mem::take(&mut m.fail_radio) { return Err("radio spawn failed".into()); }
         m.last_launch = Some(launch);
         m.radio = true;
         m.generation = g;
         Ok(())
     }
+    fn radio_present(&self) -> Option<bool> { Some(self.state().radio) }
     fn awdl(&self, _: i32, _: bool, _: bool, _: bool, no_rotation: bool, no_ldpc: bool, _: u64) -> Result<()> {
         if no_rotation {
             self.record("awdld -R");
@@ -1829,6 +1835,82 @@ fn sleep_during_clean_driver_handback_does_not_hold_dma_recovery() {
     assert!(s.lock().rt.suspended);
     assert!(!h.state().radio);
     drop(gate);
+}
+
+#[cfg_attr(test, test)]
+fn empty_stop_cannot_verify_a_previous_failed_radio_cleanup() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    boot(&s, &h, t);
+    let traits = s.lock().traits();
+    let generation = s.lock().rt.generation;
+    let epoch = s.lock().rt.epoch;
+    h.state().dirty = true;
+    assert_eq!(s.stop_radio(traits, generation, epoch), (false, false));
+    assert!(!s.lock().rt.radio_cleanup_verified);
+    assert!(!h.state().radio);
+    assert_eq!(s.stop_radio(traits, generation, epoch), (true, false));
+    assert!(!s.lock().rt.radio_cleanup_verified);
+    let gate = s.worker.lock().unwrap();
+    s.suspend();
+    assert!(s.lock().config.card_off_bus);
+    assert!(s.lock().rt.hold);
+    drop(gate);
+}
+
+#[cfg_attr(test, test)]
+fn failed_or_cancelled_radio_spawn_does_not_create_a_cleanup_hold() {
+    for cancel in [false, true] {
+        let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+        let s = Arc::new(s);
+        h.state().fail_radio = true;
+        if cancel {
+            let pending = s.clone();
+            h.state().on_radio = Some(Box::new(move || pending.suspend()));
+        }
+        s.boot();
+        s.tick(t);
+        assert!(s.lock().rt.radio_cleanup_verified);
+        assert!(!s.lock().config.card_off_bus);
+        assert!(!h.state().radio);
+        if cancel {
+            assert!(s.lock().rt.resume_after_suspend);
+            s.woke(t + sec(50));
+            s.tick(t + sec(51));
+            s.tick(t + sec(52));
+            h.line("ready on channel 6");
+            s.tick(t + sec(53));
+            assert!(h.state().radio);
+            assert!(!s.lock().config.card_off_bus);
+            assert_eq!(s.snapshot()["radio"], "on");
+        }
+    }
+}
+
+#[cfg_attr(test, test)]
+fn a_radio_created_after_sleep_cancellation_still_requires_cleanup() {
+    for woke_before_spawn in [false, true] {
+        let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+        let s = Arc::new(s);
+        let pending = s.clone();
+        h.state().on_radio = Some(Box::new(move || {
+            pending.suspend();
+            if woke_before_spawn { pending.woke(t + sec(10)); }
+        }));
+        s.boot();
+        s.tick(t);
+        assert!(h.state().radio);
+        assert!(!s.lock().rt.radio_cleanup_verified);
+        assert!(s.lock().config.card_off_bus);
+        assert!(s.lock().rt.hold);
+        {
+            let state = s.lock();
+            assert!(!state.rt.resume_after_suspend && !state.rt.resume);
+        }
+        s.woke(t + sec(50));
+        s.tick(t + sec(51));
+        assert!(s.lock().config.card_off_bus);
+        assert_eq!(s.snapshot()["radio"], "error");
+    }
 }
 
 #[cfg_attr(test, test)]
@@ -3610,6 +3692,9 @@ pub fn selftest() {
     suspend_cancels_launch_before_waiting_for_the_worker();
     suspend_during_firmware_or_bind_prevents_late_radio_launch();
     sleep_during_clean_driver_handback_does_not_hold_dma_recovery();
+    empty_stop_cannot_verify_a_previous_failed_radio_cleanup();
+    failed_or_cancelled_radio_spawn_does_not_create_a_cleanup_hold();
+    a_radio_created_after_sleep_cancellation_still_requires_cleanup();
     mediatek_default_5ghz_and_auto_wifi_failure_stop();
     mt7925_skips_auto_scans_without_auto_connect_networks();
     mt7925_background_scan_uses_scan_bg_and_backs_off_after_airdrop_yield();

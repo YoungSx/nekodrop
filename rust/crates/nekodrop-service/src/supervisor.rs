@@ -141,6 +141,9 @@ pub trait HardwareBackend: Send + Sync {
     fn captive_portal(&self, _id: Uuid) -> bool { false }
     fn dns(&self, id: Uuid, joined: Instant);
     fn radio(&self, launch: RadioLaunch, generation: u64) -> Result<()>;
+    /// Whether a radio handle exists; None means it cannot currently be checked.
+    /// Unlike alive(), an exited process still has cleanup output to inspect.
+    fn radio_present(&self) -> Option<bool> { Some(self.alive(true)) }
     fn awdl(
         &self,
         channel: i32,
@@ -176,6 +179,8 @@ struct SupervisorRuntime {
     resume: bool,
     shutdown: bool,
     suspended: bool,
+    /// A late successful spawn must still honor a sleep cancellation after wake.
+    suspend_epoch: Option<u64>,
     resume_after_suspend: bool,
     /// The association active before sleep, including a manually selected network.
     resume_network: Option<WlanNetwork>,
@@ -266,6 +271,7 @@ impl SupervisorRuntime {
             resume: false,
             shutdown: false,
             suspended: false,
+            suspend_epoch: None,
             resume_after_suspend: false,
             resume_network: None,
             retained: false,
@@ -835,6 +841,7 @@ impl Supervisor {
             // Cancel even a launch blocked in firmware preparation or SetupAPI.
             // stop() may early-return; cancellation must not depend on its state.
             s.queue(Work::Return);
+            s.rt.suspend_epoch = Some(s.rt.epoch);
             s.rt.pending = None;
             (s.traits(), s.rt.generation, s.rt.epoch)
         };
@@ -936,6 +943,7 @@ impl Supervisor {
         self.stop_radio_inner(traits, generation, epoch, false)
     }
     fn stop_radio_inner(&self, traits: ChipTraits, generation: u64, epoch: u64, suspend: bool) -> (bool, bool) {
+        let had_radio = self.hw.radio_present();
         let clean = if suspend { self.hw.suspend(traits) } else { self.hw.stop(traits, false) };
         let mut needs_recovery = false;
         for output in self.hw.output() {
@@ -960,7 +968,9 @@ impl Supervisor {
             }
             self.save(&s);
         }
-        self.lock().rt.radio_cleanup_verified = clean && !needs_recovery;
+        if had_radio == Some(true) || needs_recovery || !clean {
+            self.lock().rt.radio_cleanup_verified = clean && !needs_recovery;
+        }
         (clean && !needs_recovery, needs_recovery)
     }
 

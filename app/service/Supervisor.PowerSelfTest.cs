@@ -115,6 +115,27 @@ public sealed partial class Supervisor
                 "sleep during a clean hand-back does not persist a false hardware fault");
         }
         finally { returning._launchGate.Release(); }
+        using var failedRadio = Process.Start(new ProcessStartInfo(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"), "/d /c exit /b 7")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+        })!;
+        failedRadio.WaitForExit(3000);
+        var dirty = Create();
+        dirty._radio = failedRadio;
+        dirty._radioCleanupVerified = false;
+        Check(!dirty.KillDaemons() && dirty._radio is null && !dirty._radioCleanupVerified,
+            "a failed process exit leaves cleanup unverified");
+        Check(dirty.KillDaemons() && !dirty._radioCleanupVerified,
+            "a later empty stop cannot verify the previous failed cleanup");
+        dirty._launchGate.Wait();
+        try
+        {
+            dirty.OnPowerEvent(IntPtr.Zero, PbtApmSuspend, IntPtr.Zero);
+            Check(dirty._cfg.CardOffBus && dirty._holdFirmwareRetry,
+                "suspend still protects failed cleanup after an empty stop");
+        }
+        finally { dirty._launchGate.Release(); }
         return failures;
     }
 }

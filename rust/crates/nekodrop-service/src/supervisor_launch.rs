@@ -369,21 +369,30 @@ impl Supervisor {
             self.save(&s)
         }
         self.log(&format!("starting {} on channel {ch}", launch.exe_name));
-        {
-            let mut s = self.lock();
-            if s.rt.epoch != epoch { return Ok(()); }
-            s.rt.radio_cleanup_verified = false;
-        }
-        if let Err(e) = self.hw.radio(launch, gen) {
-            if chip_traits(c.profile.chip).restore_driver_on_failed_start {
-                self.lock().rt.hold = true
-            }
-            return Err(e);
-        }
-        if self.lock().rt.epoch != epoch {
-            return Ok(());
-        }
+        if self.lock().rt.epoch != epoch { return Ok(()); }
+        let started = self.hw.radio(launch, gen);
+        let created = started.is_ok() || self.hw.radio_present() != Some(false);
         let mut s = self.lock();
+        // A failed/cancelled spawn without a handle preserves prior cleanup evidence.
+        // A returned or unverifiable process still creates a cleanup obligation.
+        if created { s.rt.radio_cleanup_verified = false; }
+        if created && s.rt.suspend_epoch.is_some_and(|cancelled| epoch < cancelled) {
+            s.config.card_off_bus = true;
+            s.rt.hold = true;
+            s.rt.resume_after_suspend = false;
+            s.rt.resume = false;
+            s.rt.resume_network = None;
+            s.state = RadioState::Error;
+            s.detail = CARD_RECOVERY_DETAIL.into();
+            self.save(&s);
+        }
+        if s.rt.epoch != epoch { return Ok(()); }
+        if let Err(error) = started {
+            if chip_traits(c.profile.chip).restore_driver_on_failed_start {
+                s.rt.hold = true;
+            }
+            return Err(error);
+        }
         if !s.visible_panels.is_empty() && s.traits().panel_hints {
             s.rt.commands.push_back("panel-open".into())
         }

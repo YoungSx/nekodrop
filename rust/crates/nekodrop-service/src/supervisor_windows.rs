@@ -652,6 +652,13 @@ impl HardwareBackend for WindowsHardwareBackend {
             .as_ref()
             .is_some_and(|p| matches!(block(p.try_exit_status()), Ok(None)))
     }
+    fn radio_present(&self) -> Option<bool> {
+        match self.children.try_lock() {
+            Ok(children) => Some(children.radio.is_some()),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().radio.is_some()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
     fn output(&self) -> Vec<Output> {
         self.receiver
             .lock()
