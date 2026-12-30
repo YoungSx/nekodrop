@@ -11,6 +11,8 @@ public sealed partial class Supervisor
     const uint DeviceNotifyCallback = 2;
     const uint PbtApmResumeAutomatic = 0x0012;
     const uint PbtApmSuspend = 0x0004;
+    const int SuspendBudgetMs = 1200;
+    const int SuspendGateWaitMs = 200;
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     delegate uint DeviceNotifyCallbackRoutine(IntPtr context, uint type, IntPtr setting);
@@ -178,6 +180,7 @@ public sealed partial class Supervisor
 
     void SuspendRadio()
     {
+        var budget = Stopwatch.StartNew();
         lock (_lock)
         {
             if (_cts.IsCancellationRequested || _suspended) return;
@@ -192,7 +195,10 @@ public sealed partial class Supervisor
             _queuedStart = _stoppingEpoch = _stationModeEpoch = -1;
             _stationRetained = false;
         }
-        if (!_launchGate.Wait(0))
+        var remaining = Math.Max(0, SuspendBudgetMs - (int)budget.ElapsedMilliseconds);
+        // Watchdog polling also owns this gate briefly. Allow it to finish,
+        // reserving most of the same callback budget for radio DMA cleanup.
+        if (!_launchGate.Wait(Math.Min(SuspendGateWaitMs, remaining)))
         {
             bool unverified;
             lock (_lock) unverified = !_radioCleanupVerified || _cfg.CardOffBus;
@@ -204,7 +210,8 @@ public sealed partial class Supervisor
         try
         {
             Say("Windows is preparing to sleep; stopping the Wi-Fi radio before the device loses power");
-            var clean = KillDaemons(suspend: true);
+            remaining = Math.Max(0, SuspendBudgetMs - (int)budget.ElapsedMilliseconds);
+            var clean = KillDaemons(suspend: true, suspendTimeoutMs: remaining);
             lock (_lock)
             {
                 if (!clean) HoldSuspendRecovery();

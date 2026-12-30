@@ -45,6 +45,43 @@ public sealed partial class Supervisor
         Check(idle._wifiEpoch == 2 && idle._wanted,
             "a stale resume cannot stop a newer session");
 
+        using var cleanRadio = Process.Start(new ProcessStartInfo(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"),
+            "/d /c set /p command= & exit /b 0")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+        })!;
+        try
+        {
+            var polling = Create();
+            polling._radio = cleanRadio;
+            polling._radioCleanupVerified = false;
+            polling._cardTakeAttempted = polling._wanted = true;
+            polling._launchGate.Wait();
+            var release = Task.Run(() =>
+            {
+                var wait = Stopwatch.StartNew();
+                while (true)
+                {
+                    lock (polling._lock) if (polling._suspended) break;
+                    if (wait.Elapsed > TimeSpan.FromSeconds(2)) break;
+                    Thread.Yield();
+                }
+                Thread.Sleep(30);
+                polling._launchGate.Release();
+            });
+            var watch = Stopwatch.StartNew();
+            Check(polling.OnPowerEvent(IntPtr.Zero, PbtApmSuspend, IntPtr.Zero) == 0,
+                "short normal polling lets the native callback finish");
+            release.GetAwaiter().GetResult();
+            Check(watch.Elapsed < TimeSpan.FromSeconds(2), "short polling and cleanup share a bounded budget");
+            Check(cleanRadio.HasExited && polling._radioCleanupVerified && !polling._cfg.CardOffBus &&
+                !polling._suspendRadioRetained && polling._resumeAfterSuspend && polling._launchGate.CurrentCount == 1,
+                "short polling drains the radio and preserves automatic resume");
+        }
+        finally { if (!cleanRadio.HasExited) { cleanRadio.Kill(); cleanRadio.WaitForExit(3000); } }
+
         var throwing = Create();
         throwing.Changed += _ => throw new InvalidOperationException("state subscriber");
         Check(throwing.OnPowerEvent(IntPtr.Zero, PbtApmSuspend, IntPtr.Zero) == 0,
