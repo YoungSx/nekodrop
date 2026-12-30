@@ -30,6 +30,8 @@ struct Sim {
     proxy_changes_owner_on_failure: bool,
     stop_output: Option<Output>,
     on_stop: Option<Box<dyn FnOnce() + Send>>,
+    on_output: Option<Box<dyn FnOnce() + Send>>,
+    suspend_budget: Option<Duration>,
     saved_off_bus: bool,
     bus_recovered: bool,
     probe_failure: bool,
@@ -385,7 +387,8 @@ impl HardwareBackend for MockHardwareBackend {
         m.awdl = false;
         clean
     }
-    fn suspend(&self, traits: ChipTraits) -> bool {
+    fn suspend(&self, traits: ChipTraits, timeout: Duration) -> bool {
+        self.state().suspend_budget = Some(timeout);
         self.record("suspend-radio");
         self.stop(traits, false)
     }
@@ -401,6 +404,8 @@ impl HardwareBackend for MockHardwareBackend {
         }
     }
     fn output(&self) -> Vec<Output> {
+        let on_output = self.state().on_output.take();
+        if let Some(callback) = on_output { callback(); }
         std::mem::take(&mut self.state().lines)
     }
 }
@@ -1936,6 +1941,51 @@ fn sleep_recovers_off_bus_holds_only_for_other_backends() {
 }
 
 #[cfg_attr(test, test)]
+fn suspend_waits_for_a_short_normal_tick_and_preserves_resume() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
+    boot(&s, &h, t);
+    let s = Arc::new(s);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    h.state().ops.clear();
+    h.state().on_output = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }));
+    let polling = s.clone();
+    let tick = std::thread::spawn(move || polling.tick(t + sec(1)));
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let cancelling = s.clone();
+    let release = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cancelling.lock().rt.suspended {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        release_tx.send(()).unwrap();
+    });
+    let start = Instant::now();
+    s.suspend();
+    tick.join().unwrap();
+    release.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let budget = h.state().suspend_budget.unwrap();
+    assert!(budget > Duration::ZERO && budget < SUSPEND_BUDGET);
+    assert!(s.lock().rt.radio_cleanup_verified && s.lock().rt.resume_after_suspend);
+    assert!(!s.lock().config.card_off_bus && !s.lock().rt.hold);
+    assert!(!h.state().radio && h.state().proxy);
+    h.ordered(&["suspend-radio", "kill"]);
+    s.woke(t + sec(50));
+    s.tick(t + sec(51));
+    s.tick(t + sec(52));
+    h.line("ready on channel 6");
+    s.tick(t + sec(53));
+    h.ordered(&["vendor", "restart", "proxy", "radio"]);
+    assert_eq!(s.snapshot()["radio"], "on");
+}
+
+#[cfg_attr(test, test)]
 fn suspend_cancels_launch_before_waiting_for_the_worker() {
     let (s, h, t) = setup(ServiceConfig::default(), ChipKind::Mt792x);
     boot(&s, &h, t);
@@ -1952,6 +2002,7 @@ fn suspend_cancels_launch_before_waiting_for_the_worker() {
     assert!(s.lock().rt.epoch > epoch);
     assert!(s.lock().config.card_off_bus);
     assert!(h.state().radio, "unverified DMA process must be retained");
+    assert!(h.state().suspend_budget.is_none(), "a long worker must not receive an unbounded stop");
     s.woke(t + sec(50));
     s.tick(t + sec(51));
     assert_eq!(s.snapshot()["radio"], "error");
@@ -3847,6 +3898,7 @@ pub fn selftest() {
     suspend_respects_pause_and_keeps_other_radio_backends_unchanged();
     sleep_recovers_off_bus_holds_only_for_other_backends();
     suspend_cancels_launch_before_waiting_for_the_worker();
+    suspend_waits_for_a_short_normal_tick_and_preserves_resume();
     suspend_during_firmware_or_bind_prevents_late_radio_launch();
     sleep_during_clean_driver_handback_does_not_hold_dma_recovery();
     empty_stop_cannot_verify_a_previous_failed_radio_cleanup();

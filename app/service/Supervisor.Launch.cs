@@ -651,8 +651,9 @@ public sealed partial class Supervisor
         }
     }
 
-    bool KillDaemons(bool suspend = false)
+    bool KillDaemons(bool suspend = false, int suspendTimeoutMs = SuspendBudgetMs)
     {
+        var budget = suspend ? Stopwatch.StartNew() : null;
         bool hadRadio;
         lock (_lock) hadRadio = _radio is not null;
         lock (_lock)
@@ -688,10 +689,28 @@ public sealed partial class Supervisor
                     {
                         // Pipe writes and process exit share the callback budget.
                         var shutdown = Task.Run(() => SuspendProcess(p));
-                        if (!shutdown.Wait(1200) || !shutdown.GetAwaiter().GetResult())
+                        var remaining = Math.Max(0, suspendTimeoutMs - (int)budget!.ElapsedMilliseconds);
+                        if (!shutdown.Wait(remaining) || !shutdown.GetAwaiter().GetResult())
                         {
                             lock (_lock) _suspendRadioRetained = true;
                             return false;
+                        }
+                        continue;
+                    }
+                    if (suspend && ReferenceEquals(p, _awdld))
+                    {
+                        // DMA is clean. Bound pipe-client teardown as well and
+                        // leave an unfinished client for ordinary resume/stop.
+                        p.Kill();
+                        var remaining = Math.Max(0, suspendTimeoutMs - (int)budget!.ElapsedMilliseconds);
+                        if (!p.WaitForExit(remaining))
+                        {
+                            lock (_lock)
+                            {
+                                if (hadRadio) _radioCleanupVerified = clean;
+                                _radio = null;
+                            }
+                            return clean;
                         }
                         continue;
                     }

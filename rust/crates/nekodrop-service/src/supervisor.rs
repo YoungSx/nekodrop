@@ -29,6 +29,8 @@ pub enum RadioState {
 
 const OFF_BUS_DETAIL: &str = "The Wi-Fi card stopped responding (it is off the PCIe bus). Shut the PC down, unplug its power for a minute, then start it again.";
 const CARD_RECOVERY_DETAIL: &str = "Wi-Fi radio startup and driver switching are paused because the card's recovery could not be verified. Shut the PC down, unplug its power for a minute, then start it again.";
+const SUSPEND_BUDGET: Duration = Duration::from_millis(1200);
+const SUSPEND_WORKER_WAIT: Duration = Duration::from_millis(200);
 
 impl RadioState {
     pub fn as_str(self) -> &'static str {
@@ -155,7 +157,7 @@ pub trait HardwareBackend: Send + Sync {
         generation: u64,
     ) -> Result<()>;
     fn stop(&self, traits: ChipTraits, awdl_only: bool) -> bool;
-    fn suspend(&self, traits: ChipTraits) -> bool { self.stop(traits, false) }
+    fn suspend(&self, traits: ChipTraits, _: Duration) -> bool { self.stop(traits, false) }
     /// Prevent ordinary stop from killing a radio whose suspend cleanup is unknown.
     fn retain_radio(&self) {}
     fn command(&self, line: &str);
@@ -829,6 +831,7 @@ impl Supervisor {
     /// Complete the radio's DMA shutdown while the PCI device is still in D0.
     /// Driver binding is deferred until resume, outside the suspend callback.
     pub fn suspend(&self) {
+        let deadline = Instant::now() + SUSPEND_BUDGET;
         let (traits, generation, epoch) = {
             let mut s = self.lock();
             if s.rt.shutdown || s.rt.suspended || !s.traits().quiesce_before_suspend {
@@ -848,14 +851,23 @@ impl Supervisor {
             (s.traits(), s.rt.generation, s.rt.epoch)
         };
         self.log("Windows is preparing to sleep; stopping the Wi-Fi radio before the device loses power");
-        // Never wait behind a long-running launch in the SCM power callback.
-        let gate = match self.worker.try_lock() {
-            Ok(gate) => Some(gate),
-            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
+        // A normal tick briefly owns this gate too. Give it time to observe
+        // cancellation and leave, while reserving most of the budget for DMA.
+        let gate_deadline = (Instant::now() + SUSPEND_WORKER_WAIT).min(deadline);
+        let gate = loop {
+            match self.worker.try_lock() {
+                Ok(gate) => break Some(gate),
+                Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let left = gate_deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() { break None; }
+                    std::thread::sleep(left.min(Duration::from_millis(2)));
+                }
+            }
         };
         let (clean, needs_recovery) = if gate.is_some() {
-            self.stop_radio_inner(traits, generation, epoch, true)
+            self.stop_radio_inner(traits, generation, epoch,
+                Some(deadline.saturating_duration_since(Instant::now())))
         } else {
             let s = self.lock();
             // Binding is marked under the same lock as cancellation. A launch
@@ -942,11 +954,14 @@ impl Supervisor {
     // stop() drains child readers before returning. Inspect the departing generation's
     // final output here, before tick discards it as stale or a vendor bind can run.
     fn stop_radio(&self, traits: ChipTraits, generation: u64, epoch: u64) -> (bool, bool) {
-        self.stop_radio_inner(traits, generation, epoch, false)
+        self.stop_radio_inner(traits, generation, epoch, None)
     }
-    fn stop_radio_inner(&self, traits: ChipTraits, generation: u64, epoch: u64, suspend: bool) -> (bool, bool) {
+    fn stop_radio_inner(&self, traits: ChipTraits, generation: u64, epoch: u64, suspend: Option<Duration>) -> (bool, bool) {
         let had_radio = self.hw.radio_present();
-        let clean = if suspend { self.hw.suspend(traits) } else { self.hw.stop(traits, false) };
+        let clean = match suspend {
+            Some(timeout) => self.hw.suspend(traits, timeout),
+            None => self.hw.stop(traits, false),
+        };
         let mut needs_recovery = false;
         for output in self.hw.output() {
             if output.generation != generation {

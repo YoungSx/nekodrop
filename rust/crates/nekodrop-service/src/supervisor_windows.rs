@@ -604,7 +604,8 @@ impl HardwareBackend for WindowsHardwareBackend {
         }
         ok
     }
-    fn suspend(&self, _: ChipTraits) -> bool {
+    fn suspend(&self, _: ChipTraits, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         let mut children = match self.children.try_lock() {
             Ok(children) => children,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -618,14 +619,21 @@ impl HardwareBackend for WindowsHardwareBackend {
         }
         self.suspend_retained.store(true, Ordering::Release);
         let clean = children.radio.as_ref().is_none_or(|radio| {
-            block(radio.suspend(Duration::from_millis(1200)))
+            block(radio.suspend(deadline.saturating_duration_since(Instant::now())))
         });
         if clean {
             self.suspend_retained.store(false, Ordering::Release);
             children.radio.take();
             self.awdl_gen.fetch_add(1, Ordering::AcqRel);
-            if let Some(awdl) = children.awdl.take() {
-                let _ = block(awdl.stop_gracefully(runner::RadioStop::Kill, Duration::ZERO));
+            if let Some(awdl) = children.awdl.as_ref() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let stopped = block(async {
+                    tokio::time::timeout(remaining,
+                        awdl.stop_gracefully(runner::RadioStop::Kill, Duration::ZERO)).await
+                }).is_ok();
+                // DMA is already clean. Keep an unfinished pipe client for the
+                // serialized resume/stop rather than exceeding the callback budget.
+                if stopped { children.awdl.take(); }
             }
             self.cleanup();
         }
@@ -684,7 +692,7 @@ mod tests {
             assert!(backend.stop(traits, false));
             assert!(!backend.suspend_retained.load(Ordering::Acquire));
             backend.retain_radio();
-            assert!(backend.suspend(traits));
+            assert!(backend.suspend(traits, SUSPEND_BUDGET));
             assert!(!backend.suspend_retained.load(Ordering::Acquire));
             let script = dir.path().join("clean-radio.cmd");
             fs::write(&script, "@echo off\r\nset /p command=\r\nexit /b 0\r\n").unwrap();
@@ -697,8 +705,8 @@ mod tests {
             assert!(backend.radio(launch.clone(), 1).is_err(), "suspend cancels a late process spawn");
             assert!(backend.stop(traits, false));
             backend.radio(launch, 1).unwrap();
-            assert!(backend.suspend(traits));
-            assert!(backend.suspend(traits));
+            assert!(backend.suspend(traits, SUSPEND_BUDGET));
+            assert!(backend.suspend(traits, SUSPEND_BUDGET));
             assert!(!backend.suspend_retained.load(Ordering::Acquire));
         }).await.unwrap();
     }
@@ -718,7 +726,7 @@ mod tests {
                 assert!(!block(child.wait()).unwrap().success());
                 backend.children.lock().unwrap().radio = Some(child);
                 backend.retain_radio();
-                assert!(!if suspend { backend.suspend(traits) } else { backend.stop(traits, false) });
+                assert!(!if suspend { backend.suspend(traits, SUSPEND_BUDGET) } else { backend.stop(traits, false) });
                 assert!(!backend.suspend_retained.load(Ordering::Acquire));
                 assert!(backend.output().iter().any(|line| line.generation == 7
                     && line.line.contains("DMA stop could not be verified")));
@@ -742,7 +750,7 @@ mod tests {
                 children.awdl = Some(DaemonChild::spawn(ping, ["-n", "30", "127.0.0.1"], |_| {}).unwrap());
             }
             let traits = chip_traits(crate::card_catalog::ChipKind::Mt792x);
-            assert!(!backend.suspend(traits));
+            assert!(!backend.suspend(traits, SUSPEND_BUDGET));
             assert!(!backend.stop(traits, false));
             assert!(!backend.stop(traits, true));
             assert!(backend.alive(true) && backend.alive(false));
