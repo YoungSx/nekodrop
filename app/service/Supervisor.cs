@@ -206,15 +206,19 @@ public sealed partial class Supervisor : IDisposable
 
     void Publish() => Changed?.Invoke(Snapshot());
 
-    void SetCard(Card.Info card)
+    /// <summary>Updates the selected identity; returns whether a mode migration was saved.</summary>
+    bool SetCard(Card.Info? card)
     {
         lock (_lock)
         {
+            _activeInstanceId = card?.InstanceId ?? "";
+            _cardLabel = card is null ? "" : $"{card.Profile.VendorName} {card.Profile.FamilyName}";
+            if (card is null) return false;
             _profile = card.Profile;
-            _activeInstanceId = card.InstanceId;
-            _cardLabel = $"{card.Profile.VendorName} {card.Profile.FamilyName}";
             _caps = card.Profile.Capabilities;
-            if (_cfg.ApplyCardModeDefault(card.InstanceId)) SaveConfig();
+            if (!_cfg.ApplyCardModeDefault(card.InstanceId)) return false;
+            SaveConfig();
+            return true;
         }
     }
 
@@ -227,7 +231,6 @@ public sealed partial class Supervisor : IDisposable
         SayHeader();
         _ = Task.Run(WarnIfAirDropPortsReserved);
         _ = Task.Run(SetTapMetric);
-        if (Card.Find() is { } card && CardCatalog.ConcurrentOptInKey(card.InstanceId) is not null) SetCard(card);
         if (!_cfg.PausedAfterQuit && EffectiveMode() == NetMode.Concurrent) Start("boot (concurrent mode)");
         else
         {
