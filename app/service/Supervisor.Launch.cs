@@ -95,13 +95,16 @@ public sealed partial class Supervisor
                 return false;
             }
             lock (_lock) _radioScanning = false;
+            var discoveredCard = Card.Find();
+            if (discoveredCard is not null && CardCatalog.ConcurrentOptInKey(discoveredCard.InstanceId) is not null)
+                SetCard(discoveredCard);
             string? staConf = null;
             Guid? stationTapId = null;
             Wlan.Network? stationNet = null;
             if (EffectiveMode() == NetMode.Concurrent)
             {
                 var why = "";
-                var card = Card.Find();
+                var card = discoveredCard;
                 var cardFree = card is not null && !Card.TakenByProxy(card);
                 var nativeInterface = cardFree ? card?.NetworkInterfaceId : null;
                 if (nativeInterface is Guid profileInterface)
@@ -509,9 +512,7 @@ public sealed partial class Supervisor
         _takenCard = card;
         if (Card.PendingBind(card.HardwareId) is not null)
             throw new InvalidOperationException("Windows is still changing the Wi-Fi driver");
-        _profile = card.Profile;
-        _cardLabel = $"{card.Profile.VendorName} {card.Profile.FamilyName}";
-        _caps = card.Profile.Capabilities;
+        SetCard(card);
         if (card.Profile.Bus == CardCatalog.UsbBus && string.IsNullOrEmpty(card.Profile.ProxyInfName)) return;
         if (card.Started && Card.TakenByOurProxy(card))
         {

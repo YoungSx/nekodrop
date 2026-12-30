@@ -114,6 +114,7 @@ public sealed partial class Supervisor : IDisposable
     /// it is the Intel set, so those paths behave exactly as before the catalog.
     /// </summary>
     AdapterProfile _profile = CardCatalog.ActiveProfiles[0];
+    string _activeInstanceId = "";
     /// <summary>The card's chip module: every card-specific behaviour below asks it (Radio/RadioBackends.cs).</summary>
     IChipModule Chip => _profile.Module();
     AdapterCapabilities _caps = AdapterCapabilities.IntelDefault;
@@ -126,6 +127,7 @@ public sealed partial class Supervisor : IDisposable
     NetMode EffectiveMode()
     {
         var mode = CardCatalog.EffectiveMode(_cfg.Mode, _caps);
+        if (mode == NetMode.Concurrent && !_cfg.ConcurrentAllowed(_activeInstanceId)) return NetMode.OnDemand;
         /* Concurrent mode cannot join this Wi-Fi (#97): Windows keeps the card, AirDrop runs on demand. */
         return mode == NetMode.Concurrent && _fallbackReason != "" ? NetMode.OnDemand : mode;
     }
@@ -204,6 +206,18 @@ public sealed partial class Supervisor : IDisposable
 
     void Publish() => Changed?.Invoke(Snapshot());
 
+    void SetCard(Card.Info card)
+    {
+        lock (_lock)
+        {
+            _profile = card.Profile;
+            _activeInstanceId = card.InstanceId;
+            _cardLabel = $"{card.Profile.VendorName} {card.Profile.FamilyName}";
+            _caps = card.Profile.Capabilities;
+            if (_cfg.ApplyCardModeDefault(card.InstanceId)) SaveConfig();
+        }
+    }
+
     /// <summary>Called once when the service starts.</summary>
     public void Boot()
     {
@@ -213,6 +227,7 @@ public sealed partial class Supervisor : IDisposable
         SayHeader();
         _ = Task.Run(WarnIfAirDropPortsReserved);
         _ = Task.Run(SetTapMetric);
+        if (Card.Find() is { } card && CardCatalog.ConcurrentOptInKey(card.InstanceId) is not null) SetCard(card);
         if (!_cfg.PausedAfterQuit && EffectiveMode() == NetMode.Concurrent) Start("boot (concurrent mode)");
         else
         {

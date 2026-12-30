@@ -56,6 +56,8 @@ nekodrop drives the card itself and runs two "virtual interfaces" on it: one for
 
 MediaTek **MT7902**, **MT7925 / RZ717**, **MT7922 / RZ616** (Diamond tier, verified up to 47.8 MB/s send / 41.5 MB/s receive in Concurrent mode), **MT7921** (`14C3:7961` with `SUBSYS_46801A3B&REV_00` only), and **MT7920** (5 GHz Concurrent verified in [#505](https://github.com/zheznanohana/nekodrop/pull/505)) can **only join a router's 5 GHz band** in Concurrent mode (see [Supported cards](Supported-Cards-en)). If your Wi-Fi is 2.4 GHz only, Concurrent can't connect; nekodrop falls back to On demand and tells you why ([#162](https://github.com/zheznanohana/nekodrop/issues/162)). Turn on the router's 5 GHz band, or use On demand. Intel cards don't have this limit.
 
+MT7921 `14C3:7961` with `SUBSYS_46801A3B&REV_00` initially stays in On demand after installation or an upgrade that adds this support. Choose Concurrent through the normal mode selector to enable it. This explicit choice is remembered across restarts; choosing On demand or Off disables it. Other cards keep their existing defaults.
+
 ### Cards without Concurrent mode
 
 - **Other MT7921 boards, RZ608 and MT7927 / RZ738** support On demand only.
