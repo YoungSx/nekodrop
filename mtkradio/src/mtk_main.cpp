@@ -1188,6 +1188,7 @@ int main(int argc, char **argv) {
         if (ch != awdl_channel) {
           log_fmt("channel %u -> %u", awdl_channel, ch);
           awdl_channel = ch;
+          dev.set_awdl_channel(ch, width);
           set_alt(0);
           peers.reset_all();
           unicast_q.clear();

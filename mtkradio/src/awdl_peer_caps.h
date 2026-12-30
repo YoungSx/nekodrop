@@ -141,6 +141,8 @@ class AwdlPeerCapsCache {
     return {};
   }
   bool note(const uint8_t *frame, size_t len, uint64_t now) {
+    static constexpr uint8_t bssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+    if (!frame || len < 40 || std::memcmp(frame + 16, bssid, sizeof(bssid))) return false;
     AwdlPeerCapsUpdate update;
     if (!parse_awdl_peer_caps(frame, len, update) || (frame[10] & 1u)) return false;
     Entry *slot = nullptr;

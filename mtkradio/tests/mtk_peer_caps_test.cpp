@@ -30,8 +30,8 @@ struct MtkPeerCapsTest {
     }
     auto &peer = device._peers[1];
     std::memcpy(peer.mac.data(), mac, 6);
-    peer.caps = device.current_peer_caps(mac);
-    peer.programmed_bw = peer.caps.bw(device.width_mhz(), device.channel());
+    peer.caps = device.awdl_peer_caps(mac);
+    peer.programmed_bw = device.awdl_peer_bw(peer.caps);
     peer.tx_ba_active[0] = peer.tx_ba_amsdu[0] = true;
     assert(device.peer_tx_ba_active(mac) && device.peer_tx_ba_amsdu(mac));
     device._channel = 6;
@@ -40,15 +40,69 @@ struct MtkPeerCapsTest {
     device._channel = 149;
     assert(device.peer_tx_ba_active(mac));
     peer.last_used_ms = 1;
-    // The unopened proxy fails the WTBL update. Neither peer may own this WCID.
+    // A WTBL admission poll failure occurs before peer registration is sent.
+    // Keep the existing peer's ownership and BA state until firmware may change.
     assert(device.get_or_add_peer_wcid(replacement) < 0);
-    assert(device.find_peer_wcid(mac) < 0 && device.find_peer_wcid(replacement) < 0);
-    assert(!device.peer_tx_ba_active(mac) && !device.peer_tx_ba_amsdu(mac));
+    assert(device.find_peer_wcid(mac) == 1 && device.find_peer_wcid(replacement) < 0);
+    assert(device.peer_tx_ba_active(mac) && device.peer_tx_ba_amsdu(mac));
 
     // No BA sessions left. Now an outdated PHY must be reprogrammed, not reused.
+    peer.caps = {};
+    peer.tx_ba_active.fill(false);
+    peer.rx_ba_active.fill(false);
+    assert(device.get_or_add_peer_wcid(mac) < 0);
+    assert(peer.in_use && !device.peer_rate_ready(peer));
+  }
+  static void check_channel_hops(const std::vector<uint8_t> &action) {
+    MtkDevice device([](const std::string &) {});
+    const uint8_t *mac = action.data() + 10;
+    device.set_awdl_channel(149, 80);
+    device.note_peer_caps(action.data(), action.size());
+    // Register while on a 2.4 GHz social channel, then retain the BA session
+    // when returning to the 5 GHz AWDL home channel.
+    device._channel = 6;
+    device._width_mhz = 20;
+    auto &peer = device._peers[1];
     peer.in_use = true;
     std::memcpy(peer.mac.data(), mac, 6);
-    assert(device.get_or_add_peer_wcid(mac) < 0 && !peer.in_use);
+    peer.caps = device.awdl_peer_caps(mac);
+    peer.programmed_bw = device.awdl_peer_bw(peer.caps);
+    peer.rx_ba_active[0] = true;
+    peer.tx_ba_active[0] = peer.tx_ba_amsdu[0] = true;
+    assert(peer.caps.vht && peer.programmed_bw == 2);
+    assert(device.peer_phy_matches(peer));
+    assert(!device.peer_tx_ba_active(mac));
+    const auto update = MtkDevice::build_peer_phy_update(
+        1, peer.caps, device.awdl_peer_bw(peer.caps), peer.caps.ht_ampdu(true));
+    assert(update[8 + 12 + 28 + 28 + 16 + 9] == 0x12);
+    device._channel = 149;
+    device._width_mhz = 80;
+    assert(device.get_or_add_peer_wcid(mac) == 1);
+    assert(device.peer_tx_ba_active(mac) && device.peer_tx_ba_amsdu(mac));
+    const auto programmed = peer.caps;
+    // A narrow 5 GHz station visit must not reprogram the AWDL rate table.
+    device._channel = 36;
+    device._width_mhz = 20;
+    assert(device.peer_phy_matches(peer));
+    assert(!device.peer_tx_ba_active(mac));
+    assert(device.get_or_add_peer_wcid(mac) == 1);
+    TxParams requested;
+    requested.is_vht = true; requested.bw = 2; requested.nss = 2; requested.mcs = 9;
+    assert(device.peer_tx_params(mac, requested).bw == 0);
+    device._channel = 149;
+    device._width_mhz = 80;
+    assert(peer.caps == programmed);
+    assert(peer.rx_ba_active[0] && peer.tx_ba_active[0]);
+    assert(device.peer_tx_ba_active(mac) && device.peer_tx_ba_amsdu(mac));
+    // When AWDL itself is 2.4 GHz, a 5 GHz station visit must not enable VHT.
+    device.set_awdl_channel(6, 80);
+    peer.caps = device.awdl_peer_caps(mac);
+    peer.programmed_bw = device.awdl_peer_bw(peer.caps);
+    assert(peer.caps.ht && !peer.caps.vht && !peer.caps.he && peer.programmed_bw == 0);
+    device._channel = 36;
+    assert(device.peer_phy_matches(peer) && device.peer_rate_ready(peer));
+    const auto tx = device.peer_tx_params(mac, requested);
+    assert(tx.is_ht && !tx.is_vht && tx.bw == 0);
   }
 };
 } // namespace mtk
@@ -60,6 +114,8 @@ std::vector<uint8_t> frame(const uint8_t mac[6]) {
   std::vector<uint8_t> f(40);
   f[0] = 0xd0;
   std::memcpy(f.data() + 10, mac, 6);
+  const uint8_t bssid[] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+  std::memcpy(f.data() + 16, bssid, sizeof(bssid));
   const uint8_t action[] = {0x7f, 0, 0x17, 0xf2, 8};
   std::memcpy(f.data() + 24, action, sizeof(action));
   return f;
@@ -119,6 +175,10 @@ int main() {
   broken.push_back(17); broken.push_back(14); broken.push_back(0);
   assert(!cache.note(broken.data(), broken.size(), 4));
   assert(cache.get(phone) == caps);
+  auto foreign_bssid = current;
+  foreign_bssid[16] ^= 1u;
+  assert(!cache.note(foreign_bssid.data(), foreign_bssid.size(), 4));
+  assert(cache.get(modern).vht);
   for (size_t n = 0; n < old.size(); ++n) {
     mtk::AwdlPeerCapsUpdate update;
     assert(!mtk::parse_awdl_peer_caps(old.data(), n, update));
@@ -144,6 +204,12 @@ int main() {
   uint8_t unknown[6] = {2, 3, 4, 5, 6, 7};
   auto legacy = device.peer_tx_params(unknown, requested);
   assert(!legacy.is_ht && !legacy.is_vht && legacy.rate_mbps == 6);
+  mtk::TxParams ofdm;
+  ofdm.rate_mbps = 24;
+  ofdm.no_ack = true;
+  const auto explicit_ofdm = device.peer_tx_params(unknown, ofdm);
+  assert(!explicit_ofdm.is_ht && !explicit_ofdm.is_vht && explicit_ofdm.rate_mbps == 24);
+  assert(explicit_ofdm.no_ack);
 
   auto one = frame(unknown);
   tlv(one, 17, {0xbf, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0});
@@ -187,6 +253,7 @@ int main() {
   mtk::AwdlPeerCapsUpdate modern_update;
   assert(mtk::parse_awdl_peer_caps(current.data(), current.size(), modern_update));
   mtk::MtkPeerCapsTest::check_phy_update(modern_update.caps, caps);
+  mtk::MtkPeerCapsTest::check_channel_hops(current);
   mtk::MtkPeerCapsTest::check_reuse(device, modern, phone);
   std::puts("mtk_peer_caps_test: captured legacy/modern peers, malformed TLVs and per-peer rates passed");
 }

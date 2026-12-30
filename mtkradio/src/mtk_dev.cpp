@@ -2129,7 +2129,14 @@ bool MtkDevice::set_channel(uint8_t channel, unsigned width_mhz, uint8_t switch_
 
 bool MtkDevice::start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t address[6]) {
   if (!set_address(address)) return false;
-  return set_channel(channel, width_mhz);
+  if (!set_channel(channel, width_mhz)) return false;
+  set_awdl_channel(channel, width_mhz);
+  return true;
+}
+
+void MtkDevice::set_awdl_channel(uint8_t channel, unsigned width_mhz) {
+  _awdl_channel = channel;
+  _awdl_width_mhz = channel <= 14 ? 20u : width_mhz;
 }
 
 bool MtkDevice::refresh_rx_path() {
@@ -2238,7 +2245,7 @@ bool MtkDevice::recover_from_rx_stall(std::string &error) {
   };
   if (!load_firmware(_firmware_dir, error)) return fail_after_dma(nullptr);
   if (!mac_init(error)) return fail_after_dma(nullptr);
-  if (!start_monitor(saved_ch, saved_w, saved_mac.data())) {
+  if (!set_address(saved_mac.data()) || !set_channel(saved_ch, saved_w)) {
     const std::string msg = "failed to restore monitor state on ch " + std::to_string(saved_ch);
     return fail_after_dma(msg.c_str());
   }
@@ -2278,12 +2285,16 @@ bool MtkDevice::send_sniffer(bool enable) {
 }
 
 bool MtkDevice::peer_phy_matches(const PeerEntry &peer) const {
-  const auto caps = current_peer_caps(peer.mac.data());
-  return peer.caps == caps && peer.programmed_bw == caps.bw(_width_mhz, _channel);
+  const auto caps = awdl_peer_caps(peer.mac.data());
+  return peer.caps == caps && peer.programmed_bw == awdl_peer_bw(caps);
 }
 
 bool MtkDevice::peer_rate_ready(const PeerEntry &peer) const {
-  return (peer.caps.ht || peer.caps.vht) && peer_phy_matches(peer);
+  // Keep BA state across temporary visits. Only use its programmed rate table
+  // on a channel whose band and width can carry that table's rates.
+  const auto current = current_peer_caps(peer.mac.data());
+  return (peer.caps.ht || peer.caps.vht) && peer_phy_matches(peer) &&
+         current == peer.caps && current_peer_bw(current) == peer.programmed_bw;
 }
 
 bool MtkDevice::peer_tx_ba_active(const uint8_t mac[6], uint8_t tid) const {
@@ -2333,14 +2344,15 @@ int MtkDevice::find_peer_wcid(const uint8_t mac[6]) {
 
 void MtkDevice::note_peer_caps(const uint8_t *frame, size_t len) {
   if (!_peer_caps.note(frame, len, now_ms())) return;
-  const auto caps = current_peer_caps(frame + 10);
+  const auto caps = awdl_peer_caps(frame + 10);
   log("AWDL peer PHY " + mac_str(frame + 10) + ": HT=" + std::to_string(caps.ht) +
       " VHT=" + std::to_string(caps.vht) + " HE=" + std::to_string(caps.he) +
       " streams=" + std::to_string(caps.nss()) +
-      " width=" + std::to_string(20u << caps.bw(_width_mhz, _channel)));
+      " width=" + std::to_string(20u << awdl_peer_bw(caps)));
 }
 
 TxParams MtkDevice::peer_tx_params(const uint8_t mac[6], const TxParams &requested, bool prefer_ht) const {
+  if (!prefer_ht && !requested.is_ht && !requested.is_vht) return requested;
   const auto caps = current_peer_caps(mac);
   TxParams p = requested;
   TxParams legacy;
@@ -2350,7 +2362,7 @@ TxParams MtkDevice::peer_tx_params(const uint8_t mac[6], const TxParams &request
     p.is_ht = !caps.vht && caps.ht;
     p.nss = caps.nss();
     p.mcs = p.is_vht ? 7u : static_cast<uint8_t>(8u * p.nss - 1u);
-    p.bw = caps.bw(_width_mhz, _channel);
+    p.bw = current_peer_bw(caps);
     p.sgi = true;
   }
   if (p.is_vht && !caps.vht) {
@@ -2362,7 +2374,7 @@ TxParams MtkDevice::peer_tx_params(const uint8_t mac[6], const TxParams &request
   if ((p.is_ht && !caps.ht) || (!caps.ht && !caps.vht)) return legacy;
   if (!p.is_ht && !p.is_vht) return p;
   p.nss = std::max<uint8_t>(1u, std::min(p.nss, caps.nss()));
-  p.bw = std::min(p.bw, caps.bw(_width_mhz, _channel));
+  p.bw = std::min(p.bw, current_peer_bw(caps));
   if (p.is_vht) {
     // VHT MCS 9 isn't defined at 20 MHz for one or two spatial streams.
     uint8_t max_mcs = p.bw == 0 ? 8 : 9;
@@ -2448,7 +2460,7 @@ std::array<uint8_t, 104> MtkDevice::build_peer_phy_update(
 }
 
 bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
-  const AwdlPeerCaps caps = current_peer_caps(mac);
+  const AwdlPeerCaps caps = awdl_peer_caps(mac);
   if (wcid == 0 || wcid >= kApWcid) return false;
 
   /* Clear WTBL admission counter before programming/reusing wcid. */
@@ -2620,6 +2632,9 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
   req.wvht_ldpc = caps.vht && caps.ldpc(true) ? 1u : 0u;
   req.wvht_vht = caps.vht ? 1u : 0u;
 
+  // The first update can replace firmware state even if its response fails.
+  // Preserve the old peer through admission preflight, then retire it before send.
+  _peers[wcid] = {};
   uint32_t status = 0;
   if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &req, sizeof(req), true,
                     sta_cmd_timeout_ms, &status) || status != 0) {
@@ -2631,7 +2646,7 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
   /* Disabled HE records also clear capabilities left behind by a reused WCID.
    * Firmware rate control receives only modes the current peer announces. */
   {
-    const auto ext = build_peer_phy_update(wcid, caps, caps.bw(_width_mhz, _channel), ht_ampdu);
+    const auto ext = build_peer_phy_update(wcid, caps, awdl_peer_bw(caps), ht_ampdu);
     if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, ext.data(), ext.size(), true,
                       sta_cmd_timeout_ms, &status) || status != 0) {
       log("WARNING: peer HE/RA STA_REC_UPDATE failed for wcid=" + std::to_string(wcid));
@@ -2661,15 +2676,13 @@ int MtkDevice::get_or_add_peer_wcid(const uint8_t mac[6]) {
   }
   if (chosen == 0 || chosen >= kApWcid) return -1;
 
-  // The first MCU update can replace the old WCID even if the second fails.
   auto &peer = _peers[chosen];
-  peer = {};
   if (!mcu_register_peer(chosen, mac)) return -1;
 
   peer.in_use = true;
   std::memcpy(peer.mac.data(), mac, 6);
-  peer.caps = current_peer_caps(mac);
-  peer.programmed_bw = peer.caps.bw(_width_mhz, _channel);
+  peer.caps = awdl_peer_caps(mac);
+  peer.programmed_bw = awdl_peer_bw(peer.caps);
   peer.last_used_ms = now_ms();
   log("registered AWDL peer wcid=" + std::to_string(chosen) + " mac=" + mac_str(mac));
   return chosen;

@@ -105,6 +105,8 @@ public:
 
   /* Starts raw 802.11 monitor/AWDL reception and hardware ACK for `address`. */
   bool start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t address[6]);
+  /* AWDL home PHY stays independent of temporary station/scan channel visits. */
+  void set_awdl_channel(uint8_t channel, unsigned width_mhz);
   bool set_channel(uint8_t channel, unsigned width_mhz, uint8_t switch_reason = CH_SWITCH_NORMAL);
   /* Stage-1 soft RX re-arm (SET_RX_PATH + CHANNEL_SWITCH + RX filter + ring doorbells). */
   bool refresh_rx_path();
@@ -278,7 +280,16 @@ private:
   };
   bool peer_phy_matches(const PeerEntry &peer) const;
   bool peer_rate_ready(const PeerEntry &peer) const;
-  AwdlPeerCaps current_peer_caps(const uint8_t mac[6]) const { return _peer_caps.get(mac).on_channel(_channel); }
+  AwdlPeerCaps awdl_peer_caps(const uint8_t mac[6]) const {
+    return _peer_caps.get(mac).on_channel(_awdl_channel);
+  }
+  AwdlPeerCaps current_peer_caps(const uint8_t mac[6]) const {
+    return awdl_peer_caps(mac).on_channel(_channel);
+  }
+  uint8_t awdl_peer_bw(const AwdlPeerCaps &caps) const { return caps.bw(_awdl_width_mhz, _awdl_channel); }
+  uint8_t current_peer_bw(const AwdlPeerCaps &caps) const {
+    return caps.bw(std::min(_width_mhz, _awdl_width_mhz), _channel);
+  }
   struct TxTokenSlot {
     bool in_flight = false;
     uint8_t long_amsdu_wcid = 0; /* the peer, for a long A-MSDU */
@@ -331,6 +342,8 @@ private:
 
   uint8_t _channel = 149;
   unsigned _width_mhz = 80;
+  uint8_t _awdl_channel = 149;
+  unsigned _awdl_width_mhz = 80;
   uint8_t _rlm_ch = 0;
   unsigned _rlm_width = 0;
   std::string _country = "US";
