@@ -400,6 +400,11 @@ fn is_rtl_composite_non_wlan_function(instance_id: &str) -> bool {
 // Other MT7921 revisions and the RZ608 keep the on-demand fallback (#72).
 const MT7921_CONCURRENT_ID: &str = r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00";
 
+/// Newly supported Concurrent boards must not inherit an old default as consent.
+pub fn concurrent_opt_in_key(instance_id: &str) -> Option<&'static str> {
+    matches_prefix_id(instance_id, MT7921_CONCURRENT_ID).then_some(MT7921_CONCURRENT_ID)
+}
+
 fn matches_prefix_id(instance_id: &str, prefix: &str) -> bool {
     let bytes = instance_id.as_bytes();
     let pbytes = prefix.as_bytes();

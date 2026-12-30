@@ -108,7 +108,7 @@ impl Supervisor {
             if s.rt.epoch != epoch {
                 return Ok(());
             }
-            s.card(&c);
+            if s.card(&c) { self.save(&s); }
 
             s.effective_mode() == NetMode::Concurrent
         };

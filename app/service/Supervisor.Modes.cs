@@ -71,10 +71,11 @@ public sealed partial class Supervisor
         {
             if (_cts.IsCancellationRequested) return;
             var previous = EffectiveMode();
-            if (ModeSelectionNoop(mode, _cfg.Mode, previous, State, _wanted, _userOff, _fallbackReason,
+            var consentChanged = _cfg.RecordModeChoice(_activeInstanceId, mode);
+            if (!consentChanged && ModeSelectionNoop(mode, _cfg.Mode, previous, State, _wanted, _userOff, _fallbackReason,
                                   _holdFirmwareRetry, _cfg.UnsupportedNetworks.Count))
                 return;
-            _modeNeedsSave |= _cfg.Mode != mode || _cfg.UnsupportedNetworks.Count != 0;
+            _modeNeedsSave |= consentChanged || _cfg.Mode != mode || _cfg.UnsupportedNetworks.Count != 0;
             _cfg.Mode = mode;
             /* Choosing a mode is the way back after a firmware error too (#153): the hold
              * waits for "Retry", which the window does not offer once the mode changed. */
@@ -86,7 +87,7 @@ public sealed partial class Supervisor
              * Left set after switching to On-Demand or Off it stopped every hand-back from
              * reconnecting Windows' Wi-Fi until the service restarted (#334). */
             _userOff = KeepUserWifiOff(mode, _userOff);
-            if (_modeNeedsSave) { _cfg.Save(); _modeNeedsSave = false; }
+            if (_modeNeedsSave) { SaveConfig(); _modeNeedsSave = false; }
             // Register this selection under the same lock as its configuration.
             // A later request can supersede the hardware work waiting for the launch gate.
             var selected = EffectiveMode();

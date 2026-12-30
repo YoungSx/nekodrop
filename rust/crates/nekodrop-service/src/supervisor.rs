@@ -398,11 +398,12 @@ impl SupervisorInner {
                 .chip,
         )
     }
-    fn card(&mut self, c: &CardInfo) {
+    fn card(&mut self, c: &CardInfo) -> bool {
         self.active_profile = Some(c.profile.clone());
         self.active_instance_id = c.instance_id.clone();
         self.caps = c.profile.capabilities.clone();
-        self.card_name = format!("{} {}", c.profile.vendor_name, c.profile.family_name)
+        self.card_name = format!("{} {}", c.profile.vendor_name, c.profile.family_name);
+        self.config.apply_card_mode_default(&c.instance_id)
     }
     fn mode_selection_noop(&self, m: NetMode) -> bool {
         m == self.config.mode
@@ -511,11 +512,10 @@ impl SupervisorInner {
         }
         self.queue(Work::Return)
     }
-    fn mode(&mut self, m: NetMode) {
-        if self.mode_selection_noop(m) {
-            return;
-        }
+    fn mode(&mut self, m: NetMode) -> bool {
         let prev = self.effective_mode();
+        let consent_changed = self.config.record_mode_choice(&self.active_instance_id, m);
+        if !consent_changed && self.mode_selection_noop(m) { return false; }
         self.config.mode = m;
         if m != NetMode::Concurrent {
             self.rt.resume_network = None;
@@ -526,7 +526,7 @@ impl SupervisorInner {
         self.config.unsupported_networks.clear();
         self.rt.user_off = keep_user_wifi_off(m, self.rt.user_off);
         if self.config.paused_after_quit {
-            return;
+            return true;
         }
         let selected = self.effective_mode();
         let pending = self.rt.switch.is_some() || matches!(self.rt.pending, Some(Work::Switch(_)));
@@ -557,6 +557,7 @@ impl SupervisorInner {
         } else {
             self.stop()
         }
+        true
     }
     fn panel(&mut self, id: u64, visible: bool, now: Instant) {
         let before = self.visible_panels.is_empty();
@@ -640,6 +641,7 @@ impl SupervisorInner {
     pub fn effective_mode(&self) -> NetMode {
         match self.config.mode {
             NetMode::Concurrent if !self.caps.supports_concurrent_wifi => NetMode::OnDemand,
+            NetMode::Concurrent if !self.config.concurrent_allowed(&self.active_instance_id) => NetMode::OnDemand,
             NetMode::Concurrent if !self.concurrent_fallback.is_empty() => NetMode::OnDemand,
             other => other,
         }
@@ -927,7 +929,7 @@ impl Supervisor {
         let card = self.hw.find(None);
         let mut s = self.lock();
         if let Some(c) = card {
-            s.card(&c)
+            if s.card(&c) { self.save(&s); }
         }
         if !s.config.paused_after_quit && s.effective_mode().is_always_on() {
             s.start(false)
@@ -1293,12 +1295,9 @@ impl Supervisor {
             }
             "mode" => {
                 if let Some(m) = cmd["mode"].as_str().and_then(NetMode::parse_wire) {
-                    if s.mode_selection_noop(m) {
-                        return replies;
-                    }
-                    s.mode(m);
+                    if !s.mode(m) { return replies; }
                     s.allow_native_retry_once();
-                    save = true
+                    save = true;
                 }
             }
             "card-manual" => {
@@ -1320,7 +1319,7 @@ impl Supervisor {
                         s.rt.quit_return = true;
                         s.queue(Work::Return)
                     } else if let Some(card) = self.hw.find(None) {
-                        s.card(&card)
+                        s.card(&card);
                     } else {
                         s.card_name.clear();
                         s.active_instance_id.clear();

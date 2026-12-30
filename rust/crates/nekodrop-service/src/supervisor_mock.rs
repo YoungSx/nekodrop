@@ -421,6 +421,7 @@ fn mt7921_concurrent_uses_the_normal_mode_and_returns_the_adapter() {
     for (router, awdl) in [(44, 44), (161, 149)] {
         let profile = crate::card_catalog::match_active(id).unwrap();
         let h = Arc::new(MockHardwareBackend::with_profile(profile));
+        h.state().instance_id = Some(id.into());
         h.state().current = Some(WlanNetwork {
             ssid: "Home".into(), channel: router, passphrase: Some("password".into()),
             ..Default::default()
@@ -459,16 +460,90 @@ fn mt7921_concurrent_keeps_windows_on_an_unsupported_network() {
         r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00\TEST",
     ).unwrap();
     let h = Arc::new(MockHardwareBackend::with_profile(profile));
+    h.state().instance_id = Some(r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00\TEST".into());
     h.state().current = Some(WlanNetwork {
         ssid: "Campus".into(), channel: 44, security: "WPA2-Enterprise".into(),
         ..Default::default()
     });
     let s = Supervisor::with_backend(ServiceConfig::default(), &RadioPluginHost::default(), h.clone());
     s.boot();
+    s.dispatch(1, &json!({"do":"mode","mode":"concurrent"}), Instant::now());
     s.tick(Instant::now());
     assert_eq!(s.snapshot()["concurrentFallback"], "enterprise");
     assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
     assert!(!h.state().proxy);
+}
+
+#[cfg_attr(test, test)]
+fn mt7921_rollout_requires_an_explicit_concurrent_selection() {
+    let id = r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00\TEST";
+    for cfg in [ServiceConfig::default(), serde_json::from_str::<ServiceConfig>(
+        r#"{"mode":"Concurrent","keepWindowsMac":false,"idleSeconds":47}"#).unwrap()] {
+        let h = Arc::new(MockHardwareBackend::with_profile(crate::card_catalog::match_active(id).unwrap()));
+        h.state().instance_id = Some(id.into());
+        h.state().current = Some(WlanNetwork { ssid: "Home".into(), channel: 161,
+            passphrase: Some("password".into()), ..Default::default() });
+        let keep_mac = cfg.keep_windows_mac;
+        let idle = cfg.idle_seconds;
+        let s = Supervisor::with_backend(cfg, &RadioPluginHost::default(), h.clone());
+        let t = Instant::now();
+        s.boot();
+        s.tick(t);
+        assert_eq!(s.snapshot()["mode"], "ondemand");
+        assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+        assert_eq!(s.snapshot()["concurrentSupported"], true);
+        { let state = h.state(); assert!(!state.proxy && !state.radio); }
+        assert!(!h.state().ops.iter().any(|op| matches!(op.as_str(), "proxy" | "radio" | "restart")));
+        let saved = h.state().saved_config.clone().unwrap();
+        assert_eq!(saved.mode, NetMode::OnDemand);
+        assert!(saved.concurrent_opt_in_cards.is_empty());
+        assert_eq!(saved.keep_windows_mac, keep_mac);
+        assert_eq!(saved.idle_seconds, idle);
+        s.dispatch(1, &json!({"do":"mode","mode":"concurrent"}), t + sec(1));
+        s.tick(t + sec(2));
+        h.line("ready on channel 149");
+        h.line("event: wifi connected");
+        s.tick(t + sec(3));
+        assert_eq!(s.snapshot()["effectiveMode"], "concurrent");
+        assert!(h.state().radio);
+        assert!(h.state().last_launch.as_ref().unwrap().args.iter().any(|arg| arg == "--sta-config"));
+        let enabled = h.state().saved_config.clone().unwrap();
+        assert!(enabled.concurrent_allowed(id));
+        assert_eq!(enabled.concurrent_opt_in_cards.len(), 1);
+        s.dispatch(1, &json!({"do":"mode","mode":"ondemand"}), t + sec(4));
+        s.tick(t + sec(5));
+        assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+        { let state = h.state(); assert!(!state.proxy && !state.radio); }
+        assert!(s.lock().config.concurrent_opt_in_cards.is_empty());
+        // A restart honors the saved explicit enable, rather than treating all
+        // Concurrent settings as legacy defaults.
+        let restarted = Supervisor::with_backend(enabled, &RadioPluginHost::default(), h.clone());
+        restarted.boot();
+        restarted.tick(t + sec(6));
+        assert_eq!(restarted.snapshot()["mode"], "concurrent");
+        assert_eq!(restarted.snapshot()["effectiveMode"], "concurrent");
+        assert!(h.state().radio);
+    }
+}
+
+#[cfg_attr(test, test)]
+fn mt7921_rollout_does_not_change_other_boards() {
+    for id in [r"PCI\VEN_8086&DEV_2723", r"PCI\VEN_14C3&DEV_7922",
+        r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_01",
+        r"PCI\VEN_14C3&DEV_7961&SUBSYS_46821A3B&REV_00", r"PCI\VEN_14C3&DEV_0608"] {
+        let profile = crate::card_catalog::match_active(id).unwrap();
+        let supported = profile.capabilities.supports_concurrent_wifi;
+        let h = Arc::new(MockHardwareBackend::with_profile(profile));
+        h.state().instance_id = Some(id.into());
+        let s = Supervisor::with_backend(ServiceConfig::default(), &RadioPluginHost::default(), h.clone());
+        let t = Instant::now();
+        s.boot();
+        s.tick(t);
+        assert_eq!(s.snapshot()["mode"], "concurrent");
+        assert_eq!(s.snapshot()["effectiveMode"], if supported { "concurrent" } else { "ondemand" });
+        assert_eq!(h.state().radio, supported);
+        assert!(s.lock().config.concurrent_opt_in_cards.is_empty());
+    }
 }
 
 #[test]
@@ -3696,6 +3771,8 @@ pub fn selftest() {
     failed_or_cancelled_radio_spawn_does_not_create_a_cleanup_hold();
     a_radio_created_after_sleep_cancellation_still_requires_cleanup();
     mediatek_default_5ghz_and_auto_wifi_failure_stop();
+    mt7921_rollout_requires_an_explicit_concurrent_selection();
+    mt7921_rollout_does_not_change_other_boards();
     mt7925_skips_auto_scans_without_auto_connect_networks();
     mt7925_background_scan_uses_scan_bg_and_backs_off_after_airdrop_yield();
     ax201_sof_7a70_adaptive_width();

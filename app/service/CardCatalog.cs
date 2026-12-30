@@ -136,6 +136,8 @@ public static class CardCatalog
     static readonly string[] MediaTekProviders = ["MediaTek"];
     // 5 GHz stations only. Other MT7921 revisions and the RZ608 stay on demand (#72).
     const string Mt7921ConcurrentId = @"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00";
+    internal static string? ConcurrentOptInKey(string instanceId) =>
+        MatchesPrefixId(instanceId, Mt7921ConcurrentId) ? Mt7921ConcurrentId : null;
     static readonly AdapterCapabilities MtkRadioCaps = new(true, false, false, 0x100000, StationOn24GHz: false);
     static readonly AdapterCapabilities MtkRadioOnDemandCaps = new(false, false, false, 0x100000, StationOn24GHz: false);
     static readonly string[] MtkRadioProviders = ["MediaTek", "AMD"];
