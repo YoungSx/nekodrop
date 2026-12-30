@@ -1972,9 +1972,15 @@ fn suspend_waits_for_a_short_normal_tick_and_preserves_resume() {
     assert!(start.elapsed() < Duration::from_secs(2));
     let budget = h.state().suspend_budget.unwrap();
     assert!(budget > Duration::ZERO && budget < SUSPEND_BUDGET);
-    assert!(s.lock().rt.radio_cleanup_verified && s.lock().rt.resume_after_suspend);
-    assert!(!s.lock().config.card_off_bus && !s.lock().rt.hold);
-    assert!(!h.state().radio && h.state().proxy);
+    {
+        let state = s.lock();
+        assert!(state.rt.radio_cleanup_verified && state.rt.resume_after_suspend);
+        assert!(!state.config.card_off_bus && !state.rt.hold);
+    }
+    {
+        let hardware = h.state();
+        assert!(!hardware.radio && hardware.proxy);
+    }
     h.ordered(&["suspend-radio", "kill"]);
     s.woke(t + sec(50));
     s.tick(t + sec(51));
