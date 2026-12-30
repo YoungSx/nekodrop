@@ -108,13 +108,22 @@ impl Supervisor {
             if s.rt.epoch != epoch {
                 return Ok(());
             }
-            s.card(&c);
+            if s.card(&c) { self.save(&s); }
 
             s.effective_mode() == NetMode::Concurrent
         };
         let native = fresh && !card::bound_to_proxy(&c);
         if native {
-            let data = self.hw.native(&c);
+            let mut data = self.hw.native(&c);
+            {
+                let mut s = self.lock();
+                let previous = s.rt.resume_network.take();
+                if concurrent && !s.rt.user_off && data.current.is_none() {
+                    // Resume the association the user already had. This does not
+                    // opt saved networks into automatic connection.
+                    data.current = previous;
+                }
+            }
             let windows_private = concurrent && c.network_interface_id.zip(data.current.as_ref())
                 .is_some_and(|(id, net)| self.hw.native_private(id, net));
             let wired = data.current.is_none() && self.hw.wired();
@@ -262,10 +271,20 @@ impl Supervisor {
             self.log(&format!("firmware check failed: {e}"));
             return Err(e);
         }
-        if !(self.lock().rt.proxy_ready || (c.started && card::taken_by_our_proxy(&c))) {
+        let bind = {
+            let mut s = self.lock();
+            if s.rt.epoch != epoch {
+                return Ok(());
+            }
+            let bind = !(s.rt.proxy_ready || (c.started && card::taken_by_our_proxy(&c)));
+            if bind {
+                s.rt.bind_attempted = true;
+            }
+            bind
+        };
+        if bind {
             let inf = c.inf_path.rsplit(['\\', '/']).next().unwrap_or_default();
             self.log(&format!("taking the card from {inf}"));
-            self.lock().rt.bind_attempted = true;
             if let Err(e) = self.hw.bind_proxy(&c) {
                 self.log(&format!("taking the card failed: {e}"));
                 let mut s = self.lock();
@@ -309,10 +328,8 @@ impl Supervisor {
                 .filter(|_| chip_traits(c.profile.chip).station_on_awdl_channel && sta.is_some())
             {
                 n.channel
-            } else if cfg.pin_channel != 0 {
-                cfg.pin_channel
             } else {
-                requested
+                c.profile.launch_channel(requested, cfg.pin_channel)
             },
             Some(&cfg.country),
         );
@@ -337,7 +354,7 @@ impl Supervisor {
             }
             s.rt.he = launch.awdl_he80_override.unwrap_or(cfg.high_throughput);
             s.channel = ch;
-            if s.rt.peer.is_some_and(|p| p.0 == ch) && s.effective_pin() == 0 {
+            if matches!(ch, 44 | 149) && s.rt.peer.is_some_and(|p| p.0 == ch) && s.effective_pin() == 0 {
                 s.config.peer_channel = ch
             }
             s.started_at = now;
@@ -350,16 +367,30 @@ impl Supervisor {
             self.save(&s)
         }
         self.log(&format!("starting {} on channel {ch}", launch.exe_name));
-        if let Err(e) = self.hw.radio(launch, gen) {
-            if chip_traits(c.profile.chip).restore_driver_on_failed_start {
-                self.lock().rt.hold = true
-            }
-            return Err(e);
-        }
-        if self.lock().rt.epoch != epoch {
-            return Ok(());
-        }
+        if self.lock().rt.epoch != epoch { return Ok(()); }
+        let started = self.hw.radio(launch, gen);
+        let created = started.is_ok() || self.hw.radio_present() != Some(false);
         let mut s = self.lock();
+        // A failed/cancelled spawn without a handle preserves prior cleanup evidence.
+        // A returned or unverifiable process still creates a cleanup obligation.
+        if created { s.rt.radio_cleanup_verified = false; }
+        if created && s.rt.suspend_epoch.is_some_and(|cancelled| epoch < cancelled) {
+            s.config.card_off_bus = true;
+            s.rt.hold = true;
+            s.rt.resume_after_suspend = false;
+            s.rt.resume = false;
+            s.rt.resume_network = None;
+            s.state = RadioState::Error;
+            s.detail = CARD_RECOVERY_DETAIL.into();
+            self.save(&s);
+        }
+        if s.rt.epoch != epoch { return Ok(()); }
+        if let Err(error) = started {
+            if chip_traits(c.profile.chip).restore_driver_on_failed_start {
+                s.rt.hold = true;
+            }
+            return Err(error);
+        }
         if !s.visible_panels.is_empty() && s.traits().panel_hints {
             s.rt.commands.push_back("panel-open".into())
         }

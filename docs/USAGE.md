@@ -98,7 +98,7 @@ Use *Windows Settings → Apps → nekodrop → Uninstall*, or run `uninstall.ps
 | **Take the card on demand** | Native Windows vendor driver at full speed | nekodrop takes the card only when a nearby iPhone opens AirDrop or you send, then hands it right back (card is offline during the transfer) |
 | **AirDrop off / paused** | MT7925 keeps its active nekodrop Wi-Fi connection; other cards return Wi-Fi to Windows | Off |
 
-> Some adapters (Realtek PCIe/USB cards, MT7921/MT7927) support On-Demand only. See [Card Compatibility](COMPATIBILITY.md) for the full list.
+> Some adapters (Realtek PCIe/USB cards, most MT7921 boards and MT7927) support On-Demand only. See [Card Compatibility](COMPATIBILITY.md) for the full list.
 
 ### Supported Wi-Fi Security (Concurrent Mode)
 
@@ -123,7 +123,7 @@ Configure an Apple ID identity under **Settings → Accounts** to enable **Conta
 - **Apple ID Plus (`v3.3.5+`, optional):** For Apple ID accounts protected by hardware security keys (FIDO). Enable the built-in plugin under **Settings → Plugins → Accounts**, then turn on Apple ID Plus in Apple ID settings (see the [Apple ID Plus guide](APPLE-ID-PLUS.en.md)).
 - **Import from a Mac:** Export `certificate.pem`, `key.pem` (encrypted PEM keys are supported with a passphrase prompt), and `validation_record.cms` on a Mac signed in to your Apple ID using [airdrop-keychain-extractor](https://github.com/seemoo-lab/airdrop-keychain-extractor), then select the folder in the import dialog (optionally with a `.vcf` contacts export).
 
-Receiver-side Contacts Only filtering checks the sender's record against your contact hashes without verifying Apple's certificate chain signature; it is a convenience filter rather than cryptographic identity proof.
+Receiver-side Contacts Only filtering checks the sender's record against your contact hashes without verifying Apple's signature; it is a convenience filter that decides who can see this PC. Accepting without a prompt (**Always accept**, or automatic acceptance for contacts) is stricter: the sender must prove its Apple ID with a certificate and record signed by Apple.
 
 ### Multi-Ecosystem Sharing & Relay
 

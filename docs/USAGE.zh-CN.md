@@ -98,7 +98,7 @@ nekodrop 启动一分钟后检查 GitHub 新版本，之后每 6 小时检查一
 | **传文件时才开 AirDrop** | Windows 原厂驱动满速上网 | 附近 iPhone 打开 AirDrop 或你发送文件时才临时接管网卡，传完自动归还（传输期间该卡断网） |
 | **关闭 AirDrop** | MT7925 已通过 nekodrop 联网时保留当前连接；其他情况由 Windows 管理 Wi-Fi | 关闭 |
 
-> 部分网卡（如 Realtek 系列、USB 网卡、MT7921/MT7927）仅支持「按需接管」，具体支持列表见 [网卡兼容性](COMPATIBILITY.zh-CN.md)。
+> 部分网卡（如 Realtek 系列、USB 网卡、大多数 MT7921 板型及 MT7927）仅支持「按需接管」，具体支持列表见 [网卡兼容性](COMPATIBILITY.zh-CN.md)。
 
 ### 支持的 Wi-Fi 加密（并发模式）
 
@@ -123,7 +123,7 @@ nekodrop 启动一分钟后检查 GitHub 新版本，之后每 6 小时检查一
 - **Apple ID Plus（`v3.3.5+`，可选）**：面向开启了实体安全密钥（FIDO）的 Apple ID 账户。可在 **设置 → 插件 → 账号** 中安装，并在 Apple ID 设置里显式启用（详见 [APPLE-ID-PLUS.md](APPLE-ID-PLUS.md)）。
 - **从 Mac 导入**：在登录了同一 Apple ID 的 Mac 上用 [airdrop-keychain-extractor](https://github.com/seemoo-lab/airdrop-keychain-extractor) 导出 `certificate.pem`、`key.pem`（支持加密私钥，导入时弹窗输入口令）和 `validation_record.cms`，在导入窗口选中文件夹（可选附带 `.vcf` 通讯录）。
 
-接收端的「仅限联系人」过滤仅核对对方发来的验证记录与通讯录哈希，不校验证书链签名，用于日常防骚扰过滤而非密码学身份证明。
+接收端的「仅限联系人」过滤仅核对对方发来的验证记录与通讯录哈希，不校验 Apple 的签名，只用来决定谁能看到这台电脑。免询问接收（「总是接受」和自动接收联系人）更严格：对方必须用 Apple 签发的证书和记录证明自己的 Apple ID。
 
 ### 跨生态互传与中继
 

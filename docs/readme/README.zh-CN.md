@@ -68,50 +68,55 @@
   <sub>实机拍摄：未装任何 App 的 iPhone ↔ Windows 11，自带 Intel AX201，全程 Wi-Fi 在线。</sub>
 </p>
 
-## v3.7.4 稳定版 · 从 3.6.5 升级
+## v3.8.6 稳定版 · 从 3.7.4 升级
 
-标题栏换成会动的 nekodrop 字标，主题几乎什么都能换，联网方式有了图示，Wi-Fi 归还也更稳妥。新增 AC 9260 和 RTL8851BU，AC 9560 可以边上网边用 AirDrop。
+修复「总是接受」可能被同名设备冒用的安全问题，建议更新。新增读屏和键盘操作，同时联网支持更多加密方式，MT7921 / MT7922 的恢复更稳妥，ARM64 电脑可以安装局域网互传。
 
 <details>
-<summary><strong>展开完整更新</strong> · 界面、主题、网卡、联网、安卓互传</summary>
+<summary><strong>展开完整更新</strong> · 安全、界面、联网、网卡、安装</summary>
 
-**从 v3.6.5 升级**：包含 v3.6.6 到 v3.7.3 各预览版和本版的更新。
+**从 v3.7.4 升级**：包含 v3.8.0 到 v3.8.5 各预览版和本版的更新。
 
-#### 本版新增
+#### 安全修复，建议所有人更新
 
-- **字标跟着主题变粗细**：默认外观线条细，标题栏的字标更细、更小、颜色更柔和；边框粗的主题（例如像素主题）用粗字标，中间的主题自动过渡。
-- **雷达上的传输速度不再被裁掉一截**：设备下方放不下时只显示进度，列表视图照常显示速度。
-- **归还网卡更稳妥**（#804、#806，感谢 @YoungSx）：原厂驱动已经装好、只是没启动成功时，直接重启设备，不再重复安装驱动。MT7921 / MT7922 在关闭时才报告「掉线」的，也会记下来并停止接管，提示断电后再开机，网卡恢复后自动继续。
+- AirDrop 的「总是接受」以前只看对方自报的名称和型号，别的设备改成同样的名字也能免询问传入。现在还会核对由 Apple 签发的 Apple ID 证书，名称、型号和 Apple ID 都一致才自动接收。已有的设备不用重新添加，它下次发来文件并通过核对时会自动补上。无法核对 Apple ID 的设备每次都会询问，也不再显示「总是接受」。
+- 自动接收选择「仅限联系人」时，同样要先通过这项核对。感谢私下报告此问题的用户。
+- 更新 ZIP、zbus 等依赖，每周自动检查已知漏洞。解压时，条目实际大小超出声明会立即停止（#865、#866、#867，感谢 @tomacco）。
 
-#### 界面与主题
+#### 界面与无障碍
 
-- 左上角的图标和文字换成会动的 nekodrop 字标，两个 o 是一双猫眼，会反映准备、就绪、收发、成功、失败和暂停。点一下打开菜单，原来的两个菜单合成一个。
-- 主题除了颜色，还能换形状、边框、阴影、图标、背景、雷达样式、字体和动画，也可以在「常规」页逐项换成自己的图片并导出分享。商店有了分类和第一批主题，AI 助手也能查看和应用主题。
-- 四种联网方式改用直白的名字并配图：「上网和 AirDrop 同时用」「传文件时才开 AirDrop」「只用 AirDrop」「关闭 AirDrop」（#749）。
-- 双击就能安装模块和主题；拖文件、右键菜单用同一个发送窗口；传输历史在主窗口里打开；触屏会弹出触摸键盘。感谢 @loikuan 的详细反馈（#771）。
+- 支持读屏软件：侧栏、附近设备、接收请求、传输进度、历史、设置和 Wi-Fi 列表都能读出，可以全程用键盘操作。收到文件请求时，焦点先落在「拒绝」。
+- 从托盘打开首页后，点击窗口外部即可收起（#817）。「设置 → 常规」新增「关闭首页时退出」，默认关闭（#842，感谢 @abdellatifmht）。
+- 标题栏关闭按钮悬停时显示主题背景（#870，感谢 @abdellatifmht）。
+- 传输停滞时不再显示旧速度，混合发送文件和文件夹时历史容量统计更准（#848，感谢 @charleszhang309）。
 
-#### AirDrop 与网卡
+#### 联网
 
-- AirDrop 启动完成后才显示就绪。苹果设备切换蓝牙地址时更少从列表里消失，发送重试和同步也有改进；蓝牙广播位不足的电脑也能被 iPhone 看到（#720、#725、#726、#730、#760，感谢 @yanritian）。
-- **Intel**：AC 9560（8086:A370）可以边连 Wi-Fi 边用 AirDrop，实验性（#799，感谢 @tfytdyit）；新增 AC 9260（8086:2526），传文件时才开 AirDrop（#777，感谢 @huangkezhe）；BE200 改进发送大文件时的掉速和网页变慢；BE201 默认启用聚合发送，减少空闲时的鼠标卡顿（#744、#751、#695、#709，感谢 @Zhanyuanium）。
-- **Realtek**：新增 USB 网卡 RTL8851BU，达到黄金级（#775、#779、#798，感谢 @WYCJames000）；修复 RTL8821CE / RTL8821CU 可能搜不到或传不了的问题（#694）。
-- **联发科**：修复部分网卡收包停滞和重复投递；附近有多台 Apple 设备时，一台省电不再影响另一台传输（#721–#723、#783，感谢 @Starship30）。
-- **高通**：WCN7850 新增 80001EAC 板卡，修复每次启用都会漏掉大量内存的问题（#743、#766，感谢 @linyusenzz）。
-- 高通和联发科网卡按所在国家或地区自动选择 AirDrop 起始信道（#758，感谢 @chn-mx）。
+- 同时联网支持更多加密方式：WPA3-SAE H2E、GCMP、WAPI，以及从 Windows 沿用的企业网、WEP、WPA 和 TKIP 配置。需要网页登录的网络，可从 Wi-Fi 页打开登录页。[网络兼容表](https://github.com/zheznanohana/nekodrop/wiki/Modes-Concurrent-vs-On-Demand)。
 
-#### 联网与归还
+#### 网卡
 
-- 异常关机后，开机时会检查并尝试归还网卡。静态 IP、DNS 和高级属性按网卡保存并恢复；插着网线时，传完文件也会连回之前的 Wi-Fi（#719、#718、#727、#779）。
-- 同时用模式沿用 Windows 的公用 / 专用网络设置，也可以自己选；Clash 联动进程退出后自动恢复（#757，感谢 @gavinzhangth）。Radmin VPN 不再被当成有线网络（#753，感谢 @Shigz007）。
+- **Intel AC 9560**（8086:A370）同时联网时，路由器不再限于 6、44、149 信道（#815，感谢 @LLuptak），兼容性评级升为 Platinum（#809，感谢 @tfytdyit）。
+- **MT7921 / MT7922**：改进初始化、切换信道时的重置和乱序接收。无法确认网卡已安全停止时，会暂停自动重启和驱动切换（#826、#835、#839，感谢 @YoungSx）。
+- 网卡停在 Code 10 时，重启服务后仍保留恢复状态，避免反复尝试。取消固定信道后恢复自动选频（#803、#829，感谢 @YoungSx）。
 
-#### 安卓互传与文件
+#### 互传与文件
 
-- **小米互传**：同账号手机没出现时会通过蓝牙找到它；自动优先使用 Wi-Fi；「所有人」模式发送大文件不再中途断开（#800、#746、#761，感谢 @elysia703、@bighamx、@yanritian）。
-- **互传联盟 v1**：电脑发送时会创建真正的 Wi-Fi Direct 热点，手机没连上会自动重发连接信息，修复荣耀手机上的电脑名乱码（#735、#739、#750，感谢 @TongWei-TV）。
-- HEIC 转 JPG 保留拍摄时间、相机信息、地点和广色域颜色；新增「照片转 JPEG、视频保留原格式」（#790、#793、#724，感谢 @Everyone-Woohoo）。拍摄地点会一起写进 JPG，转发前请留意。
-- 安装时如果系统拒绝导入驱动证书，会自动换一种方式重试；固件下载失败时，日志写明地址和原因（#787、#762）。
+- 调整 AirDrop 引擎和插件输出的读取方式，处理启动后闪退的反馈（#822，感谢 @nitori258）。
+- 自动接收选择「所有人」时，华为分享也会自动接收（#827，感谢 @xiaweiii）。
+- 修复 UTF-16 链接快捷方式无法识别、长网址快捷方式保存时丢失扩展名，以及名称带点的实况照片与视频编号不一致（#852、#853、#854，感谢 @charleszhang309）。
 
-[查看从 v3.6.5 到 v3.7.4 的全部提交](https://github.com/zheznanohana/nekodrop/compare/v3.6.5...v3.7.4) · [v3.6.5 及更早版本的说明](../../CHANGELOG.md)
+#### 安装
+
+- Windows on ARM64 安装时自动改为仅局域网互传，不再卡在驱动步骤，设置页也不再显示「服务未运行」（#857、#858，感谢 @redreamality）。
+- 系统组件安装失败时，安装程序会提示错误并退出，不再显示安装成功（#845、#847）。
+
+#### AI 助手与插件
+
+- AI 助手可以操作设备与传输、剪贴板、历史、设置、网卡、插件和更新。打开「允许写入」后，授权有效期内不再逐次确认；只读模式不提供设备名称、剪贴板内容和历史路径。发送前会检查文件，遇到文件夹时提示先打包成 ZIP（#830，感谢 @YoungSx）。
+- 插件页面可用 `ariaLabel` 为按钮、开关和输入框指定读屏名称。
+
+[查看从 v3.7.4 到 v3.8.6 的全部提交](https://github.com/zheznanohana/nekodrop/compare/v3.7.4...v3.8.6) · [v3.7.4 及更早版本的说明](../../CHANGELOG.md)
 
 [![如何反馈 Bug · NekoDrop](../screenshots/feedback-guide-zh.png)](../screenshots/feedback-window-zh.png)
 
@@ -141,7 +146,7 @@
 - **Windows Fluent 质感 & 一体化侧栏交互**：原生支持 **Mica / Mica Alt / Acrylic** 磨砂与云母背景（尊重系统透明与高对比度设置），支持跟随系统 / 深色 / 浅色一键切换、卡片圆角实时调节与自定义主题包；首页与设置合二为一，侧栏展开时自动靠边避让任务栏，带非线性过渡动效，并提供雷达 / 列表 / 网格与「完全模仿访达」视图。
 - **富媒体系统通知**：接收图片直接出图、视频自动提取封面，B 站（含 `b23.tv`）与 YouTube 链接自动抓取标题与封面，在通知栏内即可一键接受、拒绝、打开或复制。
 
-> 当前稳定版为 **v3.5.4**。直接覆盖安装即可保留设置、账号、历史记录和插件。旧版 WPF 客户端仍可从 [v3.2.0](https://github.com/zheznanohana/nekodrop/releases/tag/v3.2.0) 下载。
+> 当前稳定版为 **v3.8.6**。直接覆盖安装即可保留设置、账号、历史记录和插件。旧版 WPF 客户端仍可从 [v3.2.0](https://github.com/zheznanohana/nekodrop/releases/tag/v3.2.0) 下载。
 
 ## [竞速榜](https://nekodrop.studiozhe.com/race/)
 
@@ -237,7 +242,8 @@
 | **MediaTek** | `mtradio` | MT7925 / AMD RZ717<br><sub>14C3:7925 14C3:0717</sub> | 同时 / 按需 (5 GHz) | <img src="../badges/tier-diamond.png" alt="Diamond" height="24"><br><sub>本次竞速来自 MT7925；钻石沿用历史实测，#547 尚未合入。 TX / RX: 40.25 / 14.85 MB/s [#547](https://github.com/zheznanohana/nekodrop/issues/547)</sub> |
 | **MediaTek** | `mtradio` | MT7902<br><sub>14C3:7902</sub> | 同时 / 按需 (5 GHz) | <img src="../badges/tier-platinum.png" alt="Platinum" height="24"><br><sub>并发仅限 5 GHz。 [#34](https://github.com/zheznanohana/nekodrop/issues/34) [#47](https://github.com/zheznanohana/nekodrop/issues/47)</sub> |
 | **MediaTek** | `mtkradio` | MT7920<br><sub>14C3:7920</sub> | 同时 / 按需 (5 GHz) | <img src="../badges/tier-platinum.png" alt="Platinum" height="24"><br><sub>两台 Acer Nitro 双向实测，另有 5 GHz 并发与驱动归还记录。 [#490](https://github.com/zheznanohana/nekodrop/issues/490) [#505](https://github.com/zheznanohana/nekodrop/issues/505)</sub> |
-| **MediaTek** | `mtkradio` | MT7921 / AMD RZ608<br><sub>14C3:7961 14C3:0608</sub> | 按需 | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>7961 实测发 41 / 收 49 MB/s；并发见 #644，尚未合入。 [#623](https://github.com/zheznanohana/nekodrop/issues/623) [#643](https://github.com/zheznanohana/nekodrop/issues/643) [#644](https://github.com/zheznanohana/nekodrop/issues/644)</sub> |
+| **MediaTek** | `mtkradio` | MT7921<br><sub>14C3:7961 · SUBSYS_46801A3B&REV_00</sub> | 同时 / 按需 (5 GHz) | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>仅此板型和修订号。路由器 161、AirDrop 149 实测双向收发。睡眠恢复和长时间负载待验证。 [#537](https://github.com/zheznanohana/nekodrop/issues/537) [#644](https://github.com/zheznanohana/nekodrop/issues/644)</sub> |
+| **MediaTek** | `mtkradio` | MT7921 / AMD RZ608<br><sub>14C3:7961 14C3:0608</sub> | 按需 | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>其他 MT7921 板型及 RZ608。7961 实测发 41 / 收 49 MB/s。 [#623](https://github.com/zheznanohana/nekodrop/issues/623) [#643](https://github.com/zheznanohana/nekodrop/issues/643) [#644](https://github.com/zheznanohana/nekodrop/issues/644)</sub> |
 | **MediaTek** | `mtradio` | MT7927 / AMD RZ738<br><sub>14C3:7927 14C3:6639 14C3:0738</sub> | 按需 | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>实验性，单机双向。</sub> |
 | **Realtek** | `devourer` | RTL8852CE<br><sub>10EC:C852</sub> | 按需 | <img src="../badges/tier-gold.png" alt="Gold" height="24"><br><sub>按需双向实测。</sub> |
 | **Realtek** | `rtw89radio` | RTL8922AE<br><sub>10EC:8922</sub> | 按需 | <img src="../badges/tier-gold.png" alt="Gold" height="24"><br><sub>双向 22–33 MB/s；不含 892B。 [#256](https://github.com/zheznanohana/nekodrop/issues/256)</sub> |
@@ -247,9 +253,11 @@
 | **Realtek** | `devourer` | RTL8822CE<br><sub>10EC:C822</sub> | 按需 | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>单机双向，仍需更多样本。</sub> |
 | **Realtek** | `devourer` | RTL8821CE<br><sub>10EC:C821</sub> | 按需 | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>Mac 双向已验证，3.5.0 正式版复测通过。 [#565](https://github.com/zheznanohana/nekodrop/issues/565)</sub> |
 | **Realtek** | `devourer` | RTL8832CU / RTL8852CU · USB<br><sub>2357:0150</sub> | 按需 · USB | <img src="../badges/tier-gold.png" alt="Gold" height="24"><br><sub>TP-Link，200 MB 双向实测。 [#531](https://github.com/zheznanohana/nekodrop/issues/531)</sub> |
+| **Realtek** | `devourer` | MSI GUAXE54 · RTL8852CU · USB<br><sub>0DB0:991D</sub> | 按需 · USB | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>实验性，仅按需。修改版 3.8.2 在信道 6 双向实测，信道 149 未能发现电脑。手动归还正常。 [#840](https://github.com/zheznanohana/nekodrop/issues/840)</sub> |
 | **Realtek** | `devourer` | RTL8821CU · USB<br><sub>0BDA:C820 · MI_02</sub> | 按需 · USB | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>仅 MI_02；须禁用内置 MI_00 蓝牙，并搭配支持 BLE 外设角色的外置蓝牙。 [#525](https://github.com/zheznanohana/nekodrop/issues/525) [#599](https://github.com/zheznanohana/nekodrop/issues/599)</sub> |
 | **Realtek** | `devourer` | RTL8851BU · USB<br><sub>0BDA:B851 · MI_02</sub> | 按需 · USB | <img src="../badges/tier-gold.png" alt="Gold" height="24"><br><sub>仅按需。双向 1 GB AirDrop 实测（PC→iPhone 4.6 MiB/s，iPhone→PC 7.5 MiB/s），内置蓝牙照常可用；2026-12-27 在 v3.7.2 正式版上 3 次空闲归还均自动连回原来的 Wi-Fi（16.2–22.2s），未连 Wi‑Fi 时不自动重连为设计。参数调优已无可测收益；旧记的约 5 分钟等待来自测试在 handback 窗口内调 netsh，service 约 2s 完成，测试已修且不影响正常使用。详见 RTL8851BU.md。 [#775](https://github.com/zheznanohana/nekodrop/issues/775) [#779](https://github.com/zheznanohana/nekodrop/issues/779)</sub> |
 | **Realtek** | `devourer` | RTL8811CU · USB<br><sub>0BDA:C811</sub> | 按需 · USB | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>单 Wi-Fi 接口，已有照片双向实测；大文件待测。 [#614](https://github.com/zheznanohana/nekodrop/issues/614)</sub> |
+| **UGREEN** | `aicradio` | AIC8800DC · USB<br><sub>A69C:88DE</sub> | 按需 · USB | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>实验性（Stage 3），仅 2.4 GHz 信道 6 / 20 MHz 单流；单机实测 iPhone 双向 AirDrop（约 0.1–0.2 MB/s）与自动归还 aicusbwifi。大文件调优与休眠恢复待测。</sub> |
 | **Intel** | `iwmradio` | AC 9560 · Jefferson Peak<br><sub>8086:A370</sub> | 同时 / 按需 🧪 | <img src="../badges/tier-platinum.png" alt="Platinum" height="24"><br><sub>仅 A370。v3.7.3 在路由器 149 信道并发模式下，同一 1.28 GB 文件双向实测通过（iPad→PC 34.8 MiB/s，PC→iPad 21.8 MiB/s），期间 Wi‑Fi 保持连接（ping 12–13 ms）；切回 Windows 后约 21 秒恢复 Wi‑Fi 并联网（按需模式空闲 90 秒交还约 15 秒重连）。v3.8.1 预览版新增跨信道并发，实测路由器 40、AirDrop 44，628 MB 文件双向传输通过。 [#653](https://github.com/zheznanohana/nekodrop/issues/653) [#659](https://github.com/zheznanohana/nekodrop/issues/659) [#799](https://github.com/zheznanohana/nekodrop/issues/799) [#809](https://github.com/zheznanohana/nekodrop/issues/809) [#815](https://github.com/zheznanohana/nekodrop/issues/815)</sub> |
 | **Intel** | `iwmradio` | AC 9260 · Thunder Peak<br><sub>8086:2526</sub> | 按需 | <img src="../badges/tier-bronze.png" alt="Bronze" height="24"><br><sub>实验性按需，与 9560（A370）共用后端，使用官方 9260 固件。 [#777](https://github.com/zheznanohana/nekodrop/issues/777)</sub> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0F7105B</sub> | 按需 | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>仅自动接管已验证的 E0F7105B（BDF：bus=pci,vendor=17cb,device=1107,subsystem-vendor=105b,subsystem-device=e0f7,qmi-chip-id=2,qmi-board-id=255）；单机双向实测（收 23.1 / 发 30.8 MiB/s）及 qcwlan 归还。 [#670](https://github.com/zheznanohana/nekodrop/issues/670)</sub> |

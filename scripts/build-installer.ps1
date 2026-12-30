@@ -78,6 +78,14 @@ if ($Offline -or $wpf -or $BundleFirmware) {
   Copy-Item "$qcaBuild\firmware\amss.bin", "$qcaBuild\firmware\m3.bin", "$qcaBuild\firmware\board-2.bin" "$stage\radio\firmware\"
 }
 
+'radio (AICSemi / UGREEN AIC8800DC USB)'
+$aicBuild = "$repo\build\aicradio"
+Copy-Item "$aicBuild\nekodrop-radio-aic.exe" "$stage\radio\"
+if ($Offline -or $wpf -or $BundleFirmware) {
+  Copy-Item "$aicBuild\firmware\fmacfw_patch_8800dc_u02.bin", "$aicBuild\firmware\fmacfw_patch_tbl_8800dc_u02.bin",
+          "$aicBuild\firmware\fmacfw_calib_8800dc_u02.bin" "$stage\radio\firmware\"
+}
+
 'radio (MediaTek MT7902)'
 $mtBuild = "$repo\build\mtradio"
 Copy-Item "$mtBuild\nekodrop-radio-mt.exe" "$stage\radio\"
@@ -313,6 +321,7 @@ Copy-Item "$repo\third_party\winawdl\LICENSE" "$stage\licenses\winawdl-MIT.txt"
 Copy-Item "$repo\third_party\winawdl\awdl\LICENSE" "$stage\licenses\awdld-GPL-3.0.txt"
 Copy-Item "$repo\third_party\winawdl\airdrop\LICENSE" "$stage\licenses\airdrop-engine-MIT.txt"
 Copy-Item "$repo\LICENSE" "$stage\licenses\nekodrop-GPL-2.0.txt"
+Copy-Item "$repo\rust\crates\nekodrop-airdrop\LICENSE.owly" "$stage\licenses\owly-airdrop-MIT.txt"
 if (-not $wpf) {
   # Keep the exception, its versioned inventory and the upstream license together.
   Copy-Item -LiteralPath "$repo\docs\GPUI.md", "$repo\docs\GPUI-dependencies.csv", "$repo\docs\GPUI-LICENSE-APACHE.txt" -Destination "$stage\licenses"

@@ -115,6 +115,8 @@ $WifiChips = @{
   '14E4:4331' = @('bcm', 'Broadcom BCM4331')
   '14E4:4353' = @('bcm', 'Broadcom BCM43224')
   '14E4:4357' = @('bcm', 'Broadcom BCM43225')
+  # MSI AXE5400 (USB 0DB0:991D, single-function C8852C die), driven over libusb/WinUSB.
+  '0DB0:991D' = @('supported-rtl-usb', 'MSI AXE5400 (RTL8852CU, experimental)')
   # TP-Link USB adapters (Realtek silicon under TP-Link's own USB VID), driven
   # over libusb/WinUSB. The RTL8832CU is the C8852C die the RTL backend runs.
   '2357:0150' = @('supported-rtl-usb', 'TP-Link RTL8832CU (USB)')
@@ -124,6 +126,8 @@ $WifiChips = @{
   '0BDA:C811' = @('supported-rtl-usb', 'Realtek RTL8811CU (USB, experimental)')
   # Realtek RTL8851BU (USB 0BDA:B851, MI_02 WLAN, native AX 1SS Kestrel path).
   '0BDA:B851' = @('supported-rtl-usb', 'Realtek RTL8851BU (USB, experimental)')
+  # UGREEN AIC8800DC (USB A69C:88DE, 2.4 GHz ch 6 WinUSB backend).
+  'A69C:88DE' = @('supported-aic-usb', 'UGREEN AIC8800DC (USB, experimental)')
 }
 # kind -> what the report says, and a hint for the reader (may be empty).
 $WifiKinds = @{
@@ -138,6 +142,7 @@ $WifiKinds = @{
   'supported-qca' = @('supported by nekodrop (on-demand AirDrop, built-in Qualcomm WCN7850 backend; boards E0F7105B and 80001EAC)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers. Uses the exact BDF of the board (subsystem 105b:e0f7, or 1eac:8000, experimental; qmi-chip-id=2,qmi-board-id=255), never a generic one.')
   'qcom-unverified' = @('not supported: unverified Qualcomm WCN7850 OEM board (keeping qcwlan)', 'Automatic takeover is currently restricted to subsystems E0F7105B and 80001EAC. Keep Qualcomm qcwlan in place on other OEM boards until an exact BDF and hand-back are verified.')
   'supported-rtl-usb' = @('supported by nekodrop (on-demand AirDrop, USB WinUSB backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the adapter only during AirDrop transfers.')
+  'supported-aic-usb' = @('supported by nekodrop (experimental, on-demand AirDrop, 2.4 GHz channel 6; USB WinUSB backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the adapter only during AirDrop transfers.')
   'intel-fw'      = @('not supported: its firmware is not shipped upstream', 'nekodrop runs the Intel cards whose firmware ForbiddenItlwm ships (API 68); this one has none there.')
   'intel-old'     = @('not supported: an older Intel generation that needs a separate radio driver', 'Adding its ID is not enough, so nekodrop has no plan for it. An Intel AX200 or AX210 works if the laptop accepts another card.')
   'intel-be-exp'  = @('supported by nekodrop (experimental, Concurrent Wi-Fi beside AirDrop or on-demand)', 'Joins Wi-Fi beside AirDrop or runs on demand while Windows keeps Wi-Fi. Please post a diagnostic report in an issue whether it works or not.')
@@ -152,7 +157,7 @@ $WifiKinds = @{
   'other'         = @('not supported: unrecognized wireless adapter', '')
 }
 $WifiVendors = @{ '8086' = 'Intel'; '10EC' = 'Realtek'; '14C3' = 'MediaTek'; '17CB' = 'Qualcomm'; '168C' = 'Qualcomm Atheros'; '14E4' = 'Broadcom'
-                  '0BDA' = 'Realtek'; '0E8D' = 'MediaTek'; '148F' = 'MediaTek (Ralink)'; '0CF3' = 'Qualcomm Atheros'; '8087' = 'Intel'; '2357' = 'TP-Link' }
+                  '0BDA' = 'Realtek'; '0E8D' = 'MediaTek'; '148F' = 'MediaTek (Ralink)'; '0CF3' = 'Qualcomm Atheros'; '8087' = 'Intel'; '2357' = 'TP-Link'; '0DB0' = 'MSI'; 'A69C' = 'AICSemi / UGREEN' }
 
 # A840 covers both the ported FM radio and a BE211 whose WH radio needs Bz
 # firmware that is not ported. The Panther Lake BE211 (E440) is.
@@ -496,8 +501,37 @@ function Get-FirewallBlockWarning($rules, [string]$installDir) {
   return "WARNING: Windows Firewall has $($hits.Count) enabled Block rule(s) for nekodrop: $($hits -join '; '). Explicit Block rules override nekodrop's Allow rules and can prevent Apple devices from discovering this PC (#277). Reinstall nekodrop or remove these Block rules."
 }
 
+# The x64 client and engine run under emulation on ARM64, the AirDrop radio
+# cannot (its register proxy is a UMDF driver): such a PC is LAN-share-only.
+function Test-Arm64Arch([string[]]$Architectures, [int[]]$ProcessorArchitectures = @()) {
+  foreach ($a in $Architectures) {
+    if ("$a" -match '^ARM64$') { return $true }
+  }
+  foreach ($code in $ProcessorArchitectures) {
+    # Win32_Processor.Architecture: 12 = ARM64 (9 = x64, 5 = 32-bit ARM).
+    if ($code -eq 12) { return $true }
+  }
+  return $false
+}
+
+function Format-Arm64Note([string[]]$Architectures, [int[]]$ProcessorArchitectures = @()) {
+  if (Test-Arm64Arch $Architectures $ProcessorArchitectures) {
+    return '- Architecture: Windows on ARM64; the AirDrop radio is x64-only, so this PC can only use LAN sharing.'
+  }
+  return $null
+}
+
 if ($SelfTest) {
   $fail = @()
+  if (-not (Test-Arm64Arch @('ARM64')) -or -not (Test-Arm64Arch @('x86', 'ARM64')) -or
+      -not (Test-Arm64Arch @('AMD64', '') @(12)) -or
+      (Test-Arm64Arch @('ARM') @(5)) -or (Test-Arm64Arch @('AMD64') @(9)) -or
+      (Test-Arm64Arch @())) {
+    $fail += 'ARM64 detection'
+  }
+  if ((Format-Arm64Note @('ARM64')) -notlike '*Windows on ARM64*') { $fail += 'ARM64 note missing' }
+  if ($null -ne (Format-Arm64Note @('AMD64') @(9))) { $fail += 'ARM64 note emitted on x64' }
+  if ($null -ne (Format-Arm64Note @('ARM') @(5))) { $fail += 'ARM64 note emitted on 32-bit ARM' }
   $unified = 'nekodrop-engine.exe'
   $svcOnly = [pscustomobject]@{Name=$unified;CommandLine='"C:\Program Files\nekodrop\nekodrop-engine.exe" service --name airdrop'}
   $air = [pscustomobject]@{Name=$unified;CommandLine='"C:\Program Files\nekodrop\nekodrop-engine.exe" "airdrop" --name private'}
@@ -583,6 +617,7 @@ if ($SelfTest) {
     @('PCI\VEN_17CB&DEV_1107&SUBSYS_12341028&REV_01\4&1', 'qcom-unverified', 'Qualcomm WCN7850 (unverified OEM board)'),
     @('PCI\VEN_168C&DEV_003E&SUBSYS_3212144F\4&1', 'qcom', 'Qualcomm Atheros QCA6174'),
     @('PCI\VEN_14E4&DEV_43A0&SUBSYS_0000106B\4&1', 'bcm', 'Broadcom BCM4360'),
+    @('USB\VID_0DB0&PID_991D&REV_0000', 'supported-rtl-usb', 'MSI AXE5400 (RTL8852CU, experimental)'),
     @('USB\VID_2357&PID_0150\00E04C000001', 'supported-rtl-usb', 'TP-Link RTL8832CU (USB)'),
     @('usb\vid_2357&pid_0150&rev_0100', 'supported-rtl-usb', 'TP-Link RTL8832CU (USB)'),
     @('USB\VID_0BDA&PID_C820&MI_02\7&1D92DF5B&0&0002', 'supported-rtl-usb', 'Realtek RTL8821CU (USB, experimental)'),
@@ -921,7 +956,9 @@ function Redact([string]$s) {
 $os = Try-Get { Get-CimInstance Win32_OperatingSystem }
 $cv = Try-Get { Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' }
 $cs = Try-Get { Get-CimInstance Win32_ComputerSystem }
-$cpu = Try-Get { (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim() }
+$proc = Try-Get { Get-CimInstance Win32_Processor | Select-Object -First 1 }
+$cpu = if ($proc -and $proc.Name) { "$($proc.Name)".Trim() }
+$cpuArch = if ($proc -and $null -ne $proc.Architecture) { @([int]$proc.Architecture) } else { @() }
 $dg = Try-Get { Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_DeviceGuard }
 $svc = Get-Service NekoDropService -ErrorAction SilentlyContinue
 $svcStart = Try-Get { (Get-CimInstance Win32_Service -Filter "Name='NekoDropService'").StartMode }
@@ -992,7 +1029,7 @@ function Wireless-Summary($dev) {
   $hw = if ($c.Bus -and $c.HardwareId -and $c.HardwareId -ne $c.Bus) { "$($c.Bus)\$($c.HardwareId)" } else { $c.HardwareId }
   return "$(Dev-Name $dev) (``$(Redact $hw)``): $($c.Chip), $($c.Status)"
 }
-$procs = @('nekodrop-radio', 'nekodrop-radio-iwm', 'nekodrop-radio-rtl', 'nekodrop-radio-rtw89', 'nekodrop-radio-qca', 'nekodrop-radio-mt', 'nekodrop-radio-mtk', 'awdld', 'nekodrop', 'nekodrop-service-rs', 'NekoDropService') | ForEach-Object {
+$procs = @('nekodrop-radio', 'nekodrop-radio-iwm', 'nekodrop-radio-aic', 'nekodrop-radio-rtl', 'nekodrop-radio-rtw89', 'nekodrop-radio-qca', 'nekodrop-radio-mt', 'nekodrop-radio-mtk', 'awdld', 'nekodrop', 'nekodrop-service-rs', 'NekoDropService') | ForEach-Object {
   $p = Get-Process $_ -ErrorAction SilentlyContinue
   if ($p) { "$_ (running)" } else { "$_ (not running)" }
 }
@@ -1112,6 +1149,11 @@ W ''
 W "- Computer: $(if ($cs) { "$($cs.Manufacturer) $($cs.Model)" })"
 W "- CPU: $cpu"
 W "- Edition: $(if ($cv) { $cv.EditionID }), $(if ($os) { $os.OSArchitecture })"
+# An x64-emulated process on ARM64 reads AMD64 in PROCESSOR_ARCHITECTURE, so
+# also check the machine value under Session Manager and Win32_Processor.
+$machineArch = Try-Get { (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE }
+$arm64Note = Format-Arm64Note @($env:PROCESSOR_ARCHITECTURE, $env:PROCESSOR_ARCHITEW6432, $machineArch) $cpuArch
+if ($arm64Note) { W $arm64Note }
 W "- VBS: $(if ($dg) { @('off', 'configured', 'running')[[int]$dg.VirtualizationBasedSecurityStatus] } else { '?' }); services running: $(if ($dg) { ($dg.SecurityServicesRunning -join ',') } else { '?' }) (2 = HVCI / Memory Integrity)"
 W "- Processes: $($procs -join ', '); AirDrop engine: $engineStatus"
 W ''
@@ -1122,7 +1164,7 @@ if ($card) {
   W "- Device: $($card.FriendlyName), status $($card.Status), class $($card.Class)"
   W "- Hardware ID: ``$(($card.InstanceId -split '\\')[1])``"
   $c = Classify-WifiCard $card.InstanceId $card.FriendlyName
-  if ($card.InstanceId -match '^PCI\\VEN_8086&DEV_(A840|7740)(?=&|\\|$)' -or $card.InstanceId -match '^USB\\VID_(?:2357&PID_0150|0BDA&PID_C820|0BDA&PID_B851)(?=&|\\|$)') {
+  if ($card.InstanceId -match '^PCI\\VEN_8086&DEV_(A840|7740)(?=&|\\|$)' -or $card.InstanceId -match '^USB\\VID_(?:0DB0&PID_991D|2357&PID_0150|0BDA&PID_C820|0BDA&PID_B851|A69C&PID_88DE)(?=&|\\|$)') {
     W "- Chip: $($c.Chip); $($c.Status)"
   }
   W "- Driver: service $(Card-Prop 'DEVPKEY_Device_Service'), INF $(Card-Prop 'DEVPKEY_Device_DriverInfPath'), version $(Card-Prop 'DEVPKEY_Device_DriverVersion'), provider $(Card-Prop 'DEVPKEY_Device_DriverProvider')"

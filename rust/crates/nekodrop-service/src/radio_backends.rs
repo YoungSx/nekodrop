@@ -14,16 +14,18 @@ pub enum RadioVendor {
     MediaTek,
     Realtek,
     Qualcomm,
+    Aic,
 }
 
 impl RadioVendor {
-    /// PCI vendor ID ("8086", "14C3", "10EC", "17CB").
+    /// PCI vendor ID ("8086", "14C3", "10EC", "17CB"; empty for USB-only vendors).
     pub const fn vendor_id(self) -> &'static str {
         match self {
             RadioVendor::Intel => "8086",
             RadioVendor::MediaTek => "14C3",
             RadioVendor::Realtek => "10EC",
             RadioVendor::Qualcomm => "17CB",
+            RadioVendor::Aic => "",
         }
     }
 
@@ -34,13 +36,15 @@ impl RadioVendor {
             RadioVendor::MediaTek => &["14C3", "0B48"],
             RadioVendor::Realtek => &["10EC"],
             RadioVendor::Qualcomm => &["17CB"],
+            RadioVendor::Aic => &[],
         }
     }
 
     /// USB vendor IDs of adapters shipping this vendor's chips (e.g. TP-Link "2357").
     pub const fn usb_vendor_ids(self) -> &'static [&'static str] {
         match self {
-            RadioVendor::Realtek => &["2357", "0BDA"],
+            RadioVendor::Realtek => &["2357", "0BDA", "0DB0"],
+            RadioVendor::Aic => &["A69C"],
             RadioVendor::Intel | RadioVendor::MediaTek | RadioVendor::Qualcomm => &[],
         }
     }
@@ -58,6 +62,7 @@ pub const fn vendor_of(chip: ChipKind) -> Option<RadioVendor> {
             Some(RadioVendor::MediaTek)
         }
         ChipKind::QcaWcn7850 => Some(RadioVendor::Qualcomm),
+        ChipKind::Aic8800Dc => Some(RadioVendor::Aic),
         ChipKind::Plugin => None,
     }
 }
@@ -188,6 +193,8 @@ pub struct ChipTraits {
     pub live_station_mode_switch: bool,
     /// A running Wi-Fi scan is let finish before the radio stops (MT7921/MT7922, #54).
     pub finish_scan_before_stop: bool,
+    /// Stop the radio while the device is still powered before system sleep.
+    pub quiesce_before_suspend: bool,
     /// Radio receives one spatial stream, so `awdld` must not announce two (MT7902, #354).
     pub single_stream: bool,
     /// The chip cannot decode LDPC, so `awdld` must not announce it (RTL8821C, #694).
@@ -213,6 +220,7 @@ impl Default for ChipTraits {
             reports_firmware_mac: false,
             live_station_mode_switch: false,
             finish_scan_before_stop: false,
+            quiesce_before_suspend: false,
             single_stream: false,
             no_rx_ldpc: false,
             disable_awdl_black_hole_rotation: false,
@@ -352,6 +360,7 @@ pub fn chip_traits(chip: ChipKind) -> ChipTraits {
             stop: RadioStop::QuitCheckExit,
             slow_scan: true,
             finish_scan_before_stop: true,
+            quiesce_before_suspend: true,
             ..Default::default()
         },
         ChipKind::Mt7927 => ChipTraits {
@@ -367,6 +376,11 @@ pub fn chip_traits(chip: ChipKind) -> ChipTraits {
             stop: RadioStop::QuitCheckExit,
             restore_driver_on_failed_start: true,
             passive_channel_fallback: false,
+            ..Default::default()
+        },
+        ChipKind::Aic8800Dc => ChipTraits {
+            stop: RadioStop::ExitsOnPipeClose,
+            single_stream: true,
             ..Default::default()
         },
         ChipKind::Plugin => ChipTraits::default(),
@@ -386,6 +400,7 @@ pub const fn chip_exe_name(chip: ChipKind) -> &'static str {
         ChipKind::Mt7902 | ChipKind::Mt7925 | ChipKind::Mt7927 => "nekodrop-radio-mt.exe",
         ChipKind::Mt792x => "nekodrop-radio-mtk.exe",
         ChipKind::QcaWcn7850 => "nekodrop-radio-qca.exe",
+        ChipKind::Aic8800Dc => "nekodrop-radio-aic.exe",
         ChipKind::Plugin => "",
     }
 }
@@ -463,6 +478,7 @@ pub fn chip_channel_for(chip: ChipKind, channel: i32, country: Option<&str>) -> 
                 default_5ghz_social_channel(country)
             }
         }
+        ChipKind::Aic8800Dc => 6,
         _ => channel,
     }
 }
@@ -494,7 +510,7 @@ pub fn supported_options(profile: &AdapterProfile) -> RadioOptions {
         ChipKind::Rtl8852 | ChipKind::Rtl8852Usb | ChipKind::Rtw89 => {
             RadioOptions::HIGH_THROUGHPUT
         }
-        ChipKind::Rtl8821 | ChipKind::Iwm => RadioOptions::NONE,
+        ChipKind::Rtl8821 | ChipKind::Iwm | ChipKind::Aic8800Dc => RadioOptions::NONE,
         ChipKind::Rtl8821Usb | ChipKind::Rtl8851Usb => RadioOptions::HIGH_THROUGHPUT,
         // WCN7850 runs 2SS VHT80 A-MPDU natively without AWDL HE80 (-H).
         ChipKind::QcaWcn7850 => RadioOptions::NONE,
@@ -515,6 +531,10 @@ fn adapt_start(start: &RadioStart) -> RadioStart {
     let mut s = start.clone();
     s.width = start.effective_width();
     match s.profile.chip {
+        ChipKind::Aic8800Dc => {
+            s.channel = 6;
+            s.width = 20;
+        }
         ChipKind::Iwx
             // AX201 SoF/HR2 (docs/AX201-SOF.md): 5 GHz at 20 MHz, without HE80. Sending
             // stalls at 80 MHz on 44 as well as on 149 (#478).
@@ -541,7 +561,7 @@ fn adapt_start(start: &RadioStart) -> RadioStart {
 /// An empty list means the backend owns the setting (no manual selector).
 pub fn channel_widths(profile: &AdapterProfile, narrow_sof: bool) -> &'static [i32] {
     match profile.chip {
-        ChipKind::Plugin => &[],
+        ChipKind::Aic8800Dc | ChipKind::Plugin => &[],
         ChipKind::Iwx if narrow_sof && is_ax201_sof_hr(profile) => &[],
         ChipKind::Rtl8821 | ChipKind::Rtl8821Usb => &[20, 40],
         ChipKind::Rtl8851Usb => &[20, 40, 80],
@@ -662,6 +682,12 @@ pub fn build_radio_launch_with_width(start: &RadioStart, width: i32) -> RadioLau
             }
         }
         ChipKind::Rtl8852 | ChipKind::Rtl8821 => {}
+        ChipKind::Aic8800Dc => {
+            if let Some(inst) = adapted.instance_id.as_deref().filter(|s| !s.is_empty()) {
+                args.push("--instance".to_string());
+                args.push(inst.to_string());
+            }
+        }
         ChipKind::Rtl8852Usb | ChipKind::Rtl8821Usb | ChipKind::Rtl8851Usb => {
             args.push("--usb".to_string());
             args.push(
@@ -890,6 +916,14 @@ mod tests {
                 },
             ),
             (
+                ChipKind::Aic8800Dc,
+                ChipTraits {
+                    stop: RadioStop::ExitsOnPipeClose,
+                    single_stream: true,
+                    ..Default::default()
+                },
+            ),
+            (
                 ChipKind::Rtw89,
                 ChipTraits {
                     stop: RadioStop::QuitCheckExit,
@@ -924,6 +958,7 @@ mod tests {
                     stop: RadioStop::QuitCheckExit,
                     slow_scan: true,
                     finish_scan_before_stop: true,
+                    quiesce_before_suspend: true,
                     ..Default::default()
                 },
             ),
@@ -1472,6 +1507,15 @@ mod tests {
             &["149", "--width", "80", "--country", "CA"],
         );
 
+        let msi = match_active(r"USB\VID_0DB0&PID_991D\1").unwrap();
+        for (channel, ch, width) in [(6, "6", "20"), (149, "149", "80")] {
+            assert_launch(
+                &plan(msi.clone(), channel, "", None, false, false, false, false, false, false),
+                "nekodrop-radio-rtl.exe",
+                &[ch, "--width", width, "--usb", "0db0:991d"],
+            );
+        }
+
         // TP-Link RTL8832CU USB
         let usb = match_active(r"USB\VID_2357&PID_0150\00e04c000001").unwrap();
         assert_eq!(supported_options(&usb), RadioOptions::HIGH_THROUGHPUT);
@@ -1782,6 +1826,25 @@ mod tests {
                 assert_eq!(is_be201(&p) || sup.contains(RadioOptions::HIGH_THROUGHPUT), has("--he80"));
             }
         }
+    }
+
+    #[test]
+    fn aic_usb_channel_and_match() {
+        let p = match_active(r"USB\VID_A69C&PID_88DE&REV_0100").unwrap();
+        assert!(match_active(r"USB\VID_A69C&PID_88DF").is_none());
+        assert!(match_active(r"USB\VID_A69C&PID_88DE0").is_none());
+        assert!(!p.capabilities.supports_concurrent_wifi);
+        let launch = plan(p.clone(), 149, "US", Some(r"C:\run\sta.conf"), true, true, true, true, true, false);
+        assert_launch(&launch, "nekodrop-radio-aic.exe", &["6", "--width", "20"]);
+        assert_eq!(launch.awdl_he80_override, Some(false));
+        let mut with_inst = RadioStart::new(p, 149);
+        with_inst.instance_id = Some(r"USB\VID_A69C&PID_88DE\00000001".into());
+        let launch_inst = build_radio_launch(&with_inst);
+        assert_launch(
+            &launch_inst,
+            "nekodrop-radio-aic.exe",
+            &["6", "--width", "20", "--instance", r"USB\VID_A69C&PID_88DE\00000001"],
+        );
     }
 
     #[test]

@@ -55,6 +55,11 @@ public sealed record AdapterProfile(string VendorId, string DeviceId, string Ven
     /// <summary>The hardware ID Windows binds a driver to (UpdateDriverForPlugAndPlayDevices).</summary>
     public string HardwareId => CardCatalog.HardwareIdOf(Bus, VendorId, DeviceId);
 
+    // GUAXE54 was undiscoverable on 149 (#840). Preserve explicit pins for retesting.
+    public int LaunchChannel(int requested, int pin) =>
+        pin != 0 ? pin :
+        requested == 149 && Bus == CardCatalog.UsbBus && VendorId == "0DB0" && DeviceId == "991D" ? 6 : requested;
+
     /// <summary>The proxy INF's name without extension, as found inside a renamed oemNN.inf (issue #12).</summary>
     public string ProxyInfStem => Path.GetFileNameWithoutExtension(ProxyInfName);
 }
@@ -134,11 +139,10 @@ public static class CardCatalog
     static readonly AdapterCapabilities Rtl8821UsbCaps = new(false, false, false, 0, SupportsHotMacRotation: false);
     static readonly AdapterCapabilities Rtl8851UsbCaps = new(false, false, false, 0, SupportsHotMacRotation: false);
     static readonly string[] MediaTekProviders = ["MediaTek"];
-    /* Same Connac2 / mt7921 family as MT7902: 2.4 GHz ACKed TX is unverified on
-     * MT7922, so Concurrent Wi-Fi stays 5 GHz only. MT7921 (7961 / RZ608) runs
-     * On-Demand only until verified safe across Windows reboots (#72): Windows
-     * keeps the vendor driver at boot and when idle, and Dispose() always hands
-     * the card back on shutdown. */
+    // 5 GHz stations only. Other MT7921 revisions and the RZ608 stay on demand (#72).
+    const string Mt7921ConcurrentId = @"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00";
+    internal static string? ConcurrentOptInKey(string instanceId) =>
+        MatchesPrefixId(instanceId, Mt7921ConcurrentId) ? Mt7921ConcurrentId : null;
     static readonly AdapterCapabilities MtkRadioCaps = new(true, false, false, 0x100000, StationOn24GHz: false);
     static readonly AdapterCapabilities MtkRadioOnDemandCaps = new(false, false, false, 0x100000, StationOn24GHz: false);
     static readonly string[] MtkRadioProviders = ["MediaTek", "AMD"];
@@ -255,6 +259,9 @@ public static class CardCatalog
         // on-demand AWDL VHT80, 2 MiB BAR0.
         new AdapterProfile("17CB", "1107", "Qualcomm", "WCN7850 (FastConnect 7800)", ChipKind.QcaWcn7850, QcaWcn7850Caps,
             ProxyInf, ProxyService, ProxyProvider, ["Qualcomm"], Active: true),
+        // Single-function MSI AXE5400. Kestrel maps 0DB0:991D to C8852C.
+        new AdapterProfile("0DB0", "991D", "MSI", "AXE5400 (RTL8852CU, experimental)", ChipKind.Rtl8852Usb, RtlUsbCaps,
+            UsbProxyInf, UsbProxyService, ProxyProvider, ["Micro-Star", "MSI", "Realtek"], Active: true) { Bus = UsbBus },
         // TP-Link RTL8832CU (USB, C8852C die): the RTL8852 devourer radio over WinUSB
         // (nekodrop-radio-rtl.exe --usb 2357:0150). On demand only, and no BAR to map.
         new AdapterProfile("2357", "0150", "TP-Link", "RTL8832CU (USB)", ChipKind.Rtl8852Usb, RtlUsbCaps,
@@ -272,6 +279,10 @@ public static class CardCatalog
         // WLAN MI_02 only, MI_00 Bluetooth stays with Windows, on demand.
         new AdapterProfile("0BDA", "B851", "Realtek", "RTL8851BU (USB, experimental)", ChipKind.Rtl8851Usb, Rtl8851UsbCaps,
             UsbProxyInf, UsbProxyService, ProxyProvider, ["Realtek"], Active: true) { Bus = UsbBus },
+        // UGREEN AIC8800DC (USB A69C:88DE, 2.4 GHz): nekodrop-radio-aic.exe over WinUSB.
+        // On-demand only, 2.4 GHz channel 6 / 20 MHz, no BAR.
+        new AdapterProfile("A69C", "88DE", "UGREEN", "AIC8800DC (USB, experimental)", ChipKind.Aic8800Dc, RtlUsbCaps,
+            UsbProxyInf, UsbProxyService, ProxyProvider, ["AIC", "UGREEN"], Active: true) { Bus = UsbBus },
     ];
 
     /// <summary>The cards the service takes.</summary>
@@ -417,7 +428,8 @@ public static class CardCatalog
                     : Wcn7850Unverified;
             }
             if (AllProfiles.FirstOrDefault(profile => profile.Bus == bus && profile.VendorId == vendor && profile.DeviceId == device) is { } builtin)
-                return builtin;
+                return MatchesPrefixId(instanceId, Mt7921ConcurrentId)
+                    ? builtin with { Capabilities = MtkRadioCaps } : builtin;
         }
         return RadioPluginHost.FindProfile(instanceId);
     }
@@ -511,6 +523,8 @@ public static class CardCatalog
             { Bus = UsbBus, VendorName = "Realtek" },
         new("rtl8811cu", "Realtek RTL8811CU (USB, experimental)", "0BDA", ChipKind.Rtl8821Usb, Rtl8821UsbCaps, ["Realtek"])
             { Bus = UsbBus, VendorName = "Realtek" },
+        new("aic8800dc", "UGREEN AIC8800DC (USB, experimental)", "A69C", ChipKind.Aic8800Dc, RtlUsbCaps, ["AIC", "UGREEN"])
+            { Bus = UsbBus, VendorName = "UGREEN" },
     ];
 
     /// <summary>
@@ -529,11 +543,13 @@ public static class CardCatalog
         // Keep manual overrides from starting the 88xx radio beside its live
         // MI_00 Bluetooth function.
         if (m.Chip == ChipKind.Rtl8821Usb && d == "B851") return null;
+        if (m.Chip == ChipKind.Aic8800Dc && d != "88DE") return null;
         // An MT7925 or MT7927 picked as its MT7902 sibling still runs its own path (same daemon, --mt7925 / --mt7927).
         var chip = m.Chip == ChipKind.Mt7902 && d is "7925" or "0717" ? ChipKind.Mt7925
                  : m.Chip == ChipKind.Mt7902 && d is "7927" or "6639" or "0738" ? ChipKind.Mt7927 : m.Chip;
         var caps = chip == ChipKind.Mt7927 ? Mt7927Caps
-                 : chip == ChipKind.Mt792x && d is "7961" or "0608" ? MtkRadioOnDemandCaps
+                 : chip == ChipKind.Mt792x && (d is "7961" or "0608") &&
+                   !MatchesPrefixId(instanceOrHardwareId, Mt7921ConcurrentId) ? MtkRadioOnDemandCaps
                  : m.Capabilities;
         var vendorName = m.VendorName != "" ? m.VendorName : v switch { "8086" => "Intel", "14C3" => "MediaTek", "17CB" => "Qualcomm", _ => "Realtek" };
         var (inf, service) = bus == UsbBus ? (UsbProxyInf, UsbProxyService) : (ProxyInf, ProxyService);
@@ -579,11 +595,12 @@ public static class CardCatalog
             (ChipKind.Rtl8852Usb, new() { Stop = RadioStop.ExitsOnPipeClose }),
             (ChipKind.Rtl8821Usb, new() { Stop = RadioStop.ExitsOnPipeClose, SingleStream = true }),
             (ChipKind.Rtl8851Usb, new() { Stop = RadioStop.ExitsOnPipeClose, SingleStream = true }),
+            (ChipKind.Aic8800Dc, new() { Stop = RadioStop.ExitsOnPipeClose, SingleStream = true }),
             (ChipKind.Rtw89, new() { Stop = RadioStop.QuitCheckExit }),
             (ChipKind.Mt7902, new() { Stop = RadioStop.Quit, SlowScan = true, SingleStream = true }),
             (ChipKind.Mt7925, new() { Stop = RadioStop.Quit, SlowScan = true, PanelHints = true, RestoreDriverOnFailedStart = true, PassiveChannelFallback = false,
                                       ReportsFirmwareMac = true, LiveStationModeSwitch = true }),
-            (ChipKind.Mt792x, new() { Stop = RadioStop.QuitCheckExit, SlowScan = true, FinishScanBeforeStop = true }),
+            (ChipKind.Mt792x, new() { Stop = RadioStop.QuitCheckExit, SlowScan = true, FinishScanBeforeStop = true, QuiesceBeforeSuspend = true }),
             (ChipKind.Mt7927, new() { Stop = RadioStop.Quit, SlowScan = true, PanelHints = true, RestoreDriverOnFailedStart = true, PassiveChannelFallback = false,
                                       ReportsFirmwareMac = true }),
             (ChipKind.QcaWcn7850, new() { Stop = RadioStop.QuitCheckExit, RestoreDriverOnFailedStart = true, PassiveChannelFallback = false }),
@@ -598,15 +615,14 @@ public static class CardCatalog
               RadioBackends.Chip(ChipKind.Mt7925).ChannelFor(149, "JP") == 149 && RadioBackends.Chip(ChipKind.Mt7902).ChannelFor(6, "TW") == 6,
               "chip start channels");
 
-        // The Intel IDs checked below, plus the Ma AX211 (7E40), BE200, AC 9560 (A370),
-        // RTL8852CE, RTL8852BE (B852/B85B), RTL8922AE (8922/892B), RTL8821CE (C821),
-        // MT7902, MT7925 and its RZ717 ID (#195), five MT7922/MT7921/MT7920 IDs,
-        // three MT7927 IDs, Qualcomm WCN7850 (17CB:1107), the RTL8832CU USB adapter
-        // and the RTL8821CU and RTL8811CU USB adapters: 44 active profiles.
+        // Match the Rust catalog self-test. PCI has 22 Intel, 7 Realtek,
+        // 12 MediaTek and 1 Qualcomm profile. USB has 6 profiles.
+        const int expectedActive = 48;
+        Check(ActiveProfiles.Count == expectedActive, $"{ActiveProfiles.Count} active profiles, expected {expectedActive}");
+        Check(AllProfiles.Count == ActiveProfiles.Count, $"{AllProfiles.Count} total profiles, expected {ActiveProfiles.Count}");
+
         string[] intel = ["43F0", "A0F0", "02F0", "06F0", "34F0", "3DF0", "4DF0",
                           "2723", "2725", "7A70", "7AF0", "51F0", "51F1", "54F0", "7F70", "7740", "A840", "7E40", "E440"];
-        Check(ActiveProfiles.Count == intel.Length + 25, $"{ActiveProfiles.Count} active profiles, expected {intel.Length + 25}");
-        Check(AllProfiles.Count == ActiveProfiles.Count, $"{AllProfiles.Count} total profiles, expected {ActiveProfiles.Count}");
         foreach (var dev in intel)
         {
             var subsystem = dev switch { "A840" => "00E4", "E440" => "4110", _ => "0090" }; // A840 with 0090 and E440 with 0094 are AX211, checked below
@@ -944,6 +960,21 @@ public static class CardCatalog
             Check(MatchActive(unknownQca) is null, $"unknown WCN7850 {unknownQca} must not be taken automatically");
         }
 
+        var msi = MatchActive(@"USB\VID_0DB0&PID_991D&REV_0000");
+        if (msi is null) fail.Add("MSI AXE5400 missing");
+        else
+        {
+            Check(EffectiveMode(NetMode.Concurrent, msi.Capabilities) == NetMode.OnDemand, "MSI must use OnDemand");
+            Check(IsVendorProviderMatch(msi, "Micro-Star INT'L CO., LTD"), "MSI provider not matched");
+            Check(msi.LaunchChannel(149, 0) == 6 && msi.LaunchChannel(44, 0) == 44 &&
+                msi.LaunchChannel(6, 149) == 149 &&
+                MatchActive(@"USB\VID_2357&PID_0150")?.LaunchChannel(149, 0) == 149, "MSI automatic channel");
+            Check(SameLaunch(BuildRadioLaunch(msi, 149, "", null, false, false),
+                "nekodrop-radio-rtl.exe", "149", "--width", "80", "--usb", "0db0:991d"), "MSI USB launch");
+        }
+        Check(MatchActive(@"USB\VID_0DB0&PID_991E") is null && MatchActive(@"PCI\VEN_0DB0&DEV_991D") is null,
+              "non-AXE5400 device matched");
+
         // Built-in TP-Link RTL8832CU (USB 2357:0150): active, the devourer radio over WinUSB,
         // on demand only, no register BAR, and --usb vid:pid on every launch.
         const string usbId = "USB\\VID_2357&PID_0150\\00e04c000001";
@@ -1080,6 +1111,21 @@ public static class CardCatalog
         Check(MatchActive(@"USB\VID_0BDA&PID_B851&MI_02") is { Chip: ChipKind.Rtl8851Usb } &&
               MatchActive(@"USB\VID_0BDA&PID_B851&MI_00") is null,
               "RTL8851BU bare hardware IDs: only MI_02 is the Wi-Fi function");
+        var aic = MatchActive(@"USB\VID_A69C&PID_88DE&REV_0100\00000001");
+        Check(aic is { Bus: UsbBus, Chip: ChipKind.Aic8800Dc, VendorName: "UGREEN", DeviceId: "88DE" } &&
+              !aic.Capabilities.SupportsConcurrentWifi && aic.Capabilities.MinBarBytes == 0 &&
+              aic.ProxyInfName == "nekodrop_winusb.inf" && aic.ProxyService == "WinUSB" &&
+              SameLaunch(BuildRadioLaunch(aic, 149, "US", @"C:\run\sta.conf", true, true, true, true, highThroughput: true),
+                         "nekodrop-radio-aic.exe", "6", "--width", "20") &&
+              SameLaunch(BuildRadioLaunch(aic, 149, "US", @"C:\run\sta.conf", true, true, true, true, highThroughput: true,
+                                          instanceId: @"USB\VID_A69C&PID_88DE\00000001"),
+                         "nekodrop-radio-aic.exe", "6", "--width", "20", "--instance", @"USB\VID_A69C&PID_88DE\00000001"),
+              "A69C:88DE AIC8800DC USB profile and launch");
+        Check(MatchActive(@"USB\VID_A69C&PID_8D81&MI_02") is null &&
+              MatchActive(@"USB\VID_A69C&PID_88DE0") is null &&
+              ManualProfile(@"USB\VID_A69C&PID_88DE", "aic8800dc") is { Chip: ChipKind.Aic8800Dc } &&
+              ManualProfile(@"USB\VID_A69C&PID_8D81", "aic8800dc") is null,
+              "AIC8800DC narrow match and manual model");
 
         // Built-in MediaTek MT7902: active, Mt76 backend, Concurrent kept; the station
         // config and the country go to the radio, no Intel option does.
@@ -1154,7 +1200,16 @@ public static class CardCatalog
               "Supervisor radio line normalization");
 
         // Built-in MediaTek MT7922 / MT7921 / MT7920: active, MtkRadio backend, 1 MiB BAR.
-        // MT7922 keeps Concurrent (5 GHz only); MT7921 (7961/0608) is forced to OnDemand (#72).
+        foreach (var (id, expected) in new[] {
+            (Mt7921ConcurrentId, true), (Mt7921ConcurrentId.ToLowerInvariant() + @"\4&1", true),
+            (Mt7921ConcurrentId + "0", false), (Mt7921ConcurrentId.Replace("REV_00", "REV_01"), false),
+            (Mt7921ConcurrentId.Replace("46801A3B", "46821A3B"), false),
+            (Mt7921ConcurrentId.Replace("7961", "0608"), false), (@"PCI\VEN_14C3&DEV_7961", false) })
+        {
+            var caps = expected ? MtkRadioCaps : MtkRadioOnDemandCaps;
+            Check(MatchActive(id)?.Capabilities == caps && ManualProfile(id, "mt7922")?.Capabilities == caps,
+                  $"MT7921 board capabilities for {id}");
+        }
         foreach (var (dev, family, concurrent) in new[] { ("0616", "MT7922 (RZ616)", true), ("7922", "MT7922", true),
                                                           ("7920", "MT7920", true), ("7961", "MT7921", false), ("0608", "MT7921 (RZ608)", false) })
         {

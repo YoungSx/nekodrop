@@ -154,7 +154,8 @@ impl SupervisorInner {
     }
     /// Looks after the card once Windows has woken; true when that queued work.
     fn wake_up(&mut self, at: Instant) -> bool {
-        if self.rt.shutdown || self.rt.stopping {
+        if self.rt.shutdown || self.rt.stopping
+            || self.rt.hold && self.config.card_off_bus && self.traits().quiesce_before_suspend {
             return false;
         }
         if !self.rt.wanted {
@@ -204,6 +205,16 @@ impl SupervisorInner {
                         .all()
                         .iter()
                         .any(|k| k.has_key() && k.auto_connect))
+    }
+    fn resolve_peer_channel(&self, requested: i32) -> (i32, bool) {
+        let target = self.rt.card.as_ref().map_or(requested, |c| {
+            radio_backends::chip_channel_for(
+                c.profile.chip,
+                c.profile.launch_channel(requested, 0),
+                Some(&self.config.country),
+            )
+        });
+        (target, target == requested)
     }
     fn watch(&mut self, now: Instant, radio: bool, awdl: bool, tap: bool, wired: bool) {
         if self.rt.pending.is_some() {
@@ -343,7 +354,8 @@ impl SupervisorInner {
                 self.queue(Work::Launch(6));
                 return;
             }
-            if let Some((ch, t)) = self.rt.peer {
+            if let Some((peer_ch, t)) = self.rt.peer {
+                let (ch, _) = self.resolve_peer_channel(peer_ch);
                 if ch != self.channel
                     && AwdlChannelPolicy::channel_move_ready(
                         matches!(self.channel, 44 | 149),
@@ -412,15 +424,22 @@ impl Supervisor {
                     s.config.peer_visits_149 = true;
                     save = true
                 }
-                if let Some(ch @ (44 | 149)) = v["channel"].as_i64() {
-                    let ch = ch as i32;
+                if let Some(requested @ (44 | 149)) = v["channel"].as_i64() {
+                    let requested = requested as i32;
                     if s.effective_pin() == 0 && !s.rt.avoid5 {
-                        if s.rt.peer.is_none_or(|p| p.0 != ch) {
-                            s.rt.peer = Some((ch, now))
-                        }
-                        if s.channel == ch {
-                            s.config.peer_channel = ch;
-                            save = true
+                        let (target, learnable) = s.resolve_peer_channel(requested);
+                        if s.channel == target {
+                            if learnable {
+                                if s.rt.peer.is_none_or(|p| p.0 != target) {
+                                    s.rt.peer = Some((target, now))
+                                }
+                                s.config.peer_channel = target;
+                                save = true
+                            } else {
+                                s.rt.peer = None;
+                            }
+                        } else if s.rt.peer.is_none_or(|p| p.0 != target) {
+                            s.rt.peer = Some((target, now))
                         }
                     }
                 }
@@ -439,6 +458,11 @@ impl Supervisor {
             use RadioControlEvent::*;
             match ev {
                 Ready { channel } => {
+                    if s.config.card_off_bus && s.traits().quiesce_before_suspend {
+                        // A delayed greeting from the same output batch is not
+                        // evidence that the failed shutdown has been recovered.
+                        continue;
+                    }
                     if s.state != RadioState::On {
                         s.last_use = now
                     }
@@ -447,7 +471,7 @@ impl Supervisor {
                     s.rt.retry_at = None;
                     if s.config.card_off_bus {
                         s.config.card_off_bus = false;
-                        save = true
+                        save = true;
                     }
                     if let Some(ch) = channel {
                         s.channel = *ch
@@ -689,6 +713,9 @@ impl Supervisor {
             }
         }
         let _gate = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if self.lock().rt.suspended {
+            return;
+        }
         let before = self.snapshot();
         for output in self.hw.output() {
             let log_line = {

@@ -3840,7 +3840,7 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
   return count;
 }
 
-bool MtkDevice::close() {
+bool MtkDevice::close(bool suspend) {
   bool clean = true;
   if ((_dma_running || _rings_ready) && _proxy.is_open()) {
     // After sleep the chip can lose the L1 mapping even though this process
@@ -3871,7 +3871,7 @@ bool MtkDevice::close() {
     } else {
       /* Stop WFDMA (including full WFDMA logic reset) and wait for TX/RX_DMA_BUSY == 0
        * BEFORE resetting WFSYS and BEFORE DmaPool32 frees any AWE physical pages (#72). */
-      const bool dma_idle = dma_disable(true, err);
+      const bool dma_idle = dma_disable(!suspend, err);
       if (!dma_idle) {
         log("shutdown: " + err);
         log("shutdown: DMA stop could not be verified");
@@ -3879,19 +3879,20 @@ bool MtkDevice::close() {
       // Never rely on a cached remap across the WFDMA reset either.
       _l1_base = 0xffffffffu;
       const bool can_reset = log_power_state("shutdown after DMA");
-      const bool attempted_reset = dma_idle && can_reset;
+      const bool attempted_reset = !suspend && dma_idle && can_reset;
       const bool reset = attempted_reset && wfsys_reset(err);
       if (!reset && attempted_reset) log("shutdown: " + err);
       _l1_base = 0xffffffffu;
       const bool responsive = can_reset && log_power_state(
           attempted_reset ? "shutdown after WFSYS" : "shutdown without WFSYS");
-      clean = dma_idle && reset && responsive;
-      if (reset || (!responsive && !_proxy.failed())) {
-        /* A completed reset or verified off-bus samples (including a card lost
-         * during reset) make replay unnecessary. Keep the emergency operations
-         * armed when DMA or register I/O is still uncertain. */
+      clean = dma_idle && (suspend || reset) && responsive;
+      if (reset || (suspend && clean) || (!responsive && !_proxy.failed())) {
+        /* A completed reset, a verified DMA stop for suspend, or verified
+         * off-bus samples make replay unnecessary. Keep emergency operations
+         * armed when DMA or register I/O remains uncertain. */
         if (!clear_close_ops()) clean = false;
       }
+      if (suspend && clean) log("suspend: DMA stopped; WFSYS reset deferred until resume");
     }
   }
   _dma_running = false;

@@ -30,7 +30,7 @@ $SupportedIntelIds = @('43F0', 'A0F0', '02F0', '06F0', '34F0', '3DF0', '4DF0', '
 $KnownCatalogIds = @($SupportedIntelIds | ForEach-Object { "8086:$_" }) + @('8086:272B', '8086:A370', '8086:2526', '10EC:C852', '10EC:C821', '10EC:B852', '10EC:B85B', '10EC:8922', '10EC:892B', '14C3:7902', '14C3:7920', '14C3:7961', '14C3:0608', '14C3:7922', '0B48:7922', '14C3:0616', '14C3:7925', '14C3:0717', '14C3:7927', '14C3:6639', '14C3:0738', '17CB:1107')
 # The USB adapters the radio drives over WinUSB ('vendor:device'), kept in step
 # with driver/winusb/nekodrop_winusb.inf and the installer/report tables.
-$KnownUsbCatalogIds = @('2357:0150', '0BDA:C820', '0BDA:B851', '0BDA:C811')
+$KnownUsbCatalogIds = @('A69C:88DE', '0DB0:991D', '2357:0150', '0BDA:C820', '0BDA:B851', '0BDA:C811')
 # PCI IDs whose automatic takeover and fallback restore are restricted to
 # verified OEM subsystem boards (matching driver/regproxy/winawdl_regproxy.inf
 # and rust/crates/nekodrop-service/src/card_catalog.rs). Devices already bound
@@ -57,8 +57,10 @@ $VendorProfiles = @{
   '17CB' = @{ Name = 'Qualcomm';         ProviderPatterns = @('Qualcomm');                          DownloadHint = 'your PC maker or Windows Update' }
   '168C' = @{ Name = 'Qualcomm Atheros'; ProviderPatterns = @('Qualcomm', 'Atheros');               DownloadHint = 'your PC maker or Windows Update' }
   '14E4' = @{ Name = 'Broadcom';         ProviderPatterns = @('Broadcom');                          DownloadHint = 'your PC maker or Windows Update' }
+  '0DB0' = @{ Name = 'MSI'; ProviderPatterns = @('Micro-Star', 'MSI', 'Realtek'); DownloadHint = 'msi.com or Windows Update' }
   '2357' = @{ Name = 'TP-Link';          ProviderPatterns = @('Realtek', 'TP-Link');                DownloadHint = 'tp-link.com or Windows Update' }
   '0BDA' = @{ Name = 'Realtek';          ProviderPatterns = @('Realtek');                           DownloadHint = 'realtek.com or Windows Update' }
+  'A69C' = @{ Name = 'UGREEN';           ProviderPatterns = @('AIC', 'UGREEN');                     DownloadHint = 'UGREEN or Windows Update' }
 }
 
 function Get-PciVendorDevice([string]$InstanceId) {
@@ -757,6 +759,13 @@ if ($SelfTest) {
   )
   $usbPkg = Select-VendorInfPackage @() $usbVendorStore '2357' 'C:\Windows' { param($p) $p -like '*oem43.inf' } { param($p) '%Dev%=Install,USB\VID_2357&PID_0150' } -HardwareId 'USB\VID_2357&PID_0150'
   if ($usbPkg -ne 'C:\Windows\INF\oem43.inf') { $fail += "TP-Link USB vendor fallback picked '$usbPkg', want oem43.inf" }
+  # Match MSI's OEM provider even when Windows has several Realtek USB packages.
+  $msiId = 'USB\VID_0DB0&PID_991D'
+  $msiStore = $usbVendorStore + @((Drv 'oem82.inf' 'netrtwlanu.inf' "Micro-Star INT'L CO., LTD" 'Net' '12/17/2024 5001.19.113.3'))
+  $msiPkg = Select-VendorInfPackage @() $msiStore '0DB0' 'C:\Windows' { param($p) $p -like '*oem82.inf' } { param($p) "%MSI_991D.DeviceDesc%=RTL8852cu.ndi,$msiId" } -HardwareId $msiId
+  if ($msiPkg -ne 'C:\Windows\INF\oem82.inf') { $fail += "MSI vendor fallback picked '$msiPkg'" }
+  $msiDev = Dev "$msiId\1" 'rtwlanu6' 'oem82.inf' 'Micro-Star' 'MSI AXE5400'
+  if (-not (Resolve-RestoreTargetDevice @($msiDev) @())) { $fail += 'MSI vendor adapter not found' }
   $usbRealtekStore = @((Drv 'oem45.inf' 'netrtwlanu.inf' 'Realtek Semiconductor Corp.' 'Net' '06/01/2024 10.0.0.2'))
   $usbRtlPkg = Select-VendorInfPackage @() $usbRealtekStore '2357' 'C:\Windows' { param($p) $false } { param($p) '' }
   if ($usbRtlPkg -ne 'C:\Windows\INF\oem45.inf') { $fail += "Realtek USB vendor fallback picked '$usbRtlPkg', want oem45.inf" }
@@ -903,7 +912,7 @@ if ($svc) {
   Set-Service NekoDropService -StartupType Disabled
   '   service stopped and disabled'
 }
-Get-Process nekodrop-radio, nekodrop-radio-iwm, nekodrop-radio-rtl, nekodrop-radio-rtw89, nekodrop-radio-qca, nekodrop-radio-mt, nekodrop-radio-mtk, awdld -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process nekodrop-radio, nekodrop-radio-iwm, nekodrop-radio-aic, nekodrop-radio-rtl, nekodrop-radio-rtw89, nekodrop-radio-qca, nekodrop-radio-mt, nekodrop-radio-mtk, awdld -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   Where-Object { $_.CommandLine -like '*airdrop*engine.py*' } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
