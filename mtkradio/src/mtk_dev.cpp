@@ -2277,11 +2277,21 @@ bool MtkDevice::send_sniffer(bool enable) {
   return mcu_send_uni(0x24u, &req, sizeof(req), true);
 }
 
+bool MtkDevice::peer_phy_matches(const PeerEntry &peer) const {
+  const auto caps = current_peer_caps(peer.mac.data());
+  return peer.caps == caps && peer.programmed_bw == caps.bw(_width_mhz, _channel);
+}
+
+bool MtkDevice::peer_rate_ready(const PeerEntry &peer) const {
+  return (peer.caps.ht || peer.caps.vht) && peer_phy_matches(peer);
+}
+
 bool MtkDevice::peer_tx_ba_active(const uint8_t mac[6], uint8_t tid) const {
   if (!mac || tid >= 8) return false;
   for (uint8_t wcid = 1; wcid < kApWcid; wcid++) {
     if (_peers[wcid].in_use && std::memcmp(_peers[wcid].mac.data(), mac, 6) == 0) {
-      return _peers[wcid].tx_ba_active[tid];
+      // A stale PHY must not keep queued long A-MSDUs or new aggregates alive.
+      return _peers[wcid].tx_ba_active[tid] && peer_rate_ready(_peers[wcid]);
     }
   }
   return false;
@@ -2291,7 +2301,8 @@ bool MtkDevice::peer_tx_ba_amsdu(const uint8_t mac[6], uint8_t tid) const {
   if (!mac || tid >= 8) return false;
   for (uint8_t wcid = 1; wcid < kApWcid; wcid++) {
     if (_peers[wcid].in_use && std::memcmp(_peers[wcid].mac.data(), mac, 6) == 0) {
-      return _peers[wcid].tx_ba_active[tid] && _peers[wcid].tx_ba_amsdu[tid];
+      const auto &peer = _peers[wcid];
+      return peer.tx_ba_active[tid] && peer.tx_ba_amsdu[tid] && peer_rate_ready(peer);
     }
   }
   return false;
@@ -2320,16 +2331,66 @@ int MtkDevice::find_peer_wcid(const uint8_t mac[6]) {
   return -1;
 }
 
-/* Max MPDU 3895B, RX LDPC, SGI80, RX STBC 1, Max AMPDU Exp 7 (1 MiB) */
-constexpr uint32_t kPeerVhtCap = 0x03800130u;
+void MtkDevice::note_peer_caps(const uint8_t *frame, size_t len) {
+  if (!_peer_caps.note(frame, len, now_ms())) return;
+  const auto caps = current_peer_caps(frame + 10);
+  log("AWDL peer PHY " + mac_str(frame + 10) + ": HT=" + std::to_string(caps.ht) +
+      " VHT=" + std::to_string(caps.vht) + " HE=" + std::to_string(caps.he) +
+      " streams=" + std::to_string(caps.nss()) +
+      " width=" + std::to_string(20u << caps.bw(_width_mhz, _channel)));
+}
+
+TxParams MtkDevice::peer_tx_params(const uint8_t mac[6], const TxParams &requested, bool prefer_ht) const {
+  const auto caps = current_peer_caps(mac);
+  TxParams p = requested;
+  TxParams legacy;
+  legacy.no_ack = requested.no_ack;
+  if (prefer_ht) {
+    p.is_vht = caps.vht;
+    p.is_ht = !caps.vht && caps.ht;
+    p.nss = caps.nss();
+    p.mcs = p.is_vht ? 7u : static_cast<uint8_t>(8u * p.nss - 1u);
+    p.bw = caps.bw(_width_mhz, _channel);
+    p.sgi = true;
+  }
+  if (p.is_vht && !caps.vht) {
+    p.is_vht = false;
+    p.is_ht = caps.ht;
+    p.mcs = static_cast<uint8_t>(8u * (std::clamp<uint8_t>(p.nss, 1, caps.nss()) - 1u) +
+                                 std::min<uint8_t>(p.mcs, 7));
+  }
+  if ((p.is_ht && !caps.ht) || (!caps.ht && !caps.vht)) return legacy;
+  if (!p.is_ht && !p.is_vht) return p;
+  p.nss = std::max<uint8_t>(1u, std::min(p.nss, caps.nss()));
+  p.bw = std::min(p.bw, caps.bw(_width_mhz, _channel));
+  if (p.is_vht) {
+    // VHT MCS 9 isn't defined at 20 MHz for one or two spatial streams.
+    uint8_t max_mcs = p.bw == 0 ? 8 : 9;
+    for (unsigned i = 0; i < p.nss; ++i) {
+      const unsigned map = (caps.vht_rx_mcs >> (2u * i)) & 3u;
+      max_mcs = std::min<uint8_t>(max_mcs, static_cast<uint8_t>(7u + map));
+    }
+    p.mcs = std::min(p.mcs, max_mcs);
+  } else {
+    p.mcs = std::min<uint8_t>(p.mcs, 15u);
+    while (!(caps.ht_mcs[p.mcs / 8u] & (1u << (p.mcs & 7u)))) {
+      if (!p.mcs) return legacy;
+      --p.mcs;
+    }
+    p.nss = static_cast<uint8_t>(p.mcs / 8u + 1u);
+  }
+  p.sgi = p.sgi && caps.sgi(p.bw);
+  return p;
+}
 
 bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
+  const AwdlPeerCaps caps = current_peer_caps(mac);
   if (wcid == 0 || wcid >= kApWcid) return false;
 
   /* Clear WTBL admission counter before programming/reusing wcid. */
   rmw(MT_WTBL_UPDATE, MT_WTBL_UPDATE_WLAN_IDX,
       field_prep(MT_WTBL_UPDATE_WLAN_IDX, wcid) | MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
-  (void)poll_reg(MT_WTBL_UPDATE, MT_WTBL_UPDATE_BUSY, 0, 100);
+  if (!poll_reg(MT_WTBL_UPDATE, MT_WTBL_UPDATE_BUSY, 0, 100)) return false;
 
 #pragma pack(push, 1)
   struct PeerStaRecMsg {
@@ -2448,13 +2509,13 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
 
   req.ht_tag = STA_REC_HT;
   req.ht_len = 8;
-  req.ht_cap = 0x016fu; /* HT RX LDPC, 40 MHz, SMPS disabled, SGI20/40, RX STBC 1, Max AMSDU 3839B */
+  req.ht_cap = caps.ht ? caps.ht_cap : 0;
 
   req.vht_tag = STA_REC_VHT;
   req.vht_len = 16;
-  req.vht_cap = kPeerVhtCap;
-  req.vht_rx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
-  req.vht_tx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
+  req.vht_cap = caps.vht ? caps.vht_cap & ~3u : 0;
+  req.vht_rx_mcs_map = caps.vht_rx_mcs;
+  req.vht_tx_mcs_map = caps.vht_tx_mcs;
 
   req.wtbl_tlv_tag = STA_REC_WTBL;
   req.wtbl_tlv_len = 76; /* 4 + 8 + 20 + 12 + 8 + 12 + 12 */
@@ -2483,23 +2544,28 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
 
   req.wht_tag = WTBL_HT;
   req.wht_len = 12;
-  req.wht_ht = 1;
-  req.wht_ldpc = 1;
-  req.wht_af = 7; /* max(ht_af=3, vht_af=7) for 1 MiB VHT A-MPDU */
+  req.wht_ht = caps.ht ? 1u : 0u;
+  req.wht_ldpc = caps.ht && caps.ldpc(false) ? 1u : 0u;
+  const uint8_t ht_ampdu = caps.ht_ampdu(uses_64k_ht_ampdu());
+  req.wht_af = std::max<uint8_t>(ht_ampdu & 3u,
+                                caps.vht ? (caps.vht_cap >> 23) & 7u : 0u);
+  req.wht_mm = ht_ampdu >> 2;
 
   req.wvht_tag = WTBL_VHT;
   req.wvht_len = 12;
-  req.wvht_ldpc = 1;
-  req.wvht_vht = 1;
+  req.wvht_ldpc = caps.vht && caps.ldpc(true) ? 1u : 0u;
+  req.wvht_vht = caps.vht ? 1u : 0u;
 
-  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &req, sizeof(req), true)) {
+  uint32_t status = 0;
+  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &req, sizeof(req), true,
+                    sta_cmd_timeout_ms, &status) || status != 0) {
     log("WARNING: peer STA_REC_UPDATE failed for wcid=" + std::to_string(wcid) + " peer=" +
         mac_str(mac));
     return false;
   }
 
-  /* Follow-up STA_REC_UPDATE: program Connac2 PHY + HE + HE_V2 + RA + STATE
-   * (80 MHz 2SS MCS 0-11, LDPC, A-MSDU in A-MPDU) so firmware RA can ramp to HE80 2SS. */
+  /* Disabled HE records also clear capabilities left behind by a reused WCID.
+   * Firmware rate control receives only modes the current peer announces. */
   {
     constexpr size_t kPhyBytes = 12, kHeBytes = 28, kHeV2Bytes = 28, kRaBytes = 16, kStateBytes = 12;
     uint8_t ext[8 + kPhyBytes + kHeBytes + kHeV2Bytes + kRaBytes + kStateBytes]{};
@@ -2524,41 +2590,44 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
     put16(phy, 0x15); /* STA_REC_PHY */
     put16(phy + 2, kPhyBytes);
     put16(phy + 4, 0x0540);
-    phy[6] = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6); /* OFDM | HT | VHT | HE */
-    phy[7] = uses_64k_ht_ampdu() ? 0x1fu : 0x1du; /* HT AMPDU: 64 or 16 KiB, 16 us fallback */
+    phy[6] = (1u << 3) | (caps.ht ? 1u << 4 : 0u) | (caps.vht ? 1u << 5 : 0u) |
+             (caps.he ? 1u << 6 : 0u);
+    phy[7] = ht_ampdu;
 
     uint8_t *he = phy + kPhyBytes;
     put16(he, 0x0e); /* STA_REC_HE */
     put16(he + 2, kHeBytes);
-    put32(he + 4, (1u << 6) | (1u << 4)); /* LDPC | A-MSDU in A-MPDU */
-    he[10] = 2; /* 80 MHz directly */
-    he[18] = 2; /* 16 us nominal packet padding */
-    put16(he + 20, 0xfffau); /* 2SS MCS 0-11 */
+    put32(he + 4, caps.he ? (1u << 6) | (1u << 4) : 0u);
+    he[10] = caps.he ? 2u : 0u;
+    he[18] = caps.he ? 2u : 0u;
+    put16(he + 20, caps.he ? 0xfffcu : 0xffffu); /* HE baseline: 1SS MCS 0-7 */
 
     uint8_t *he_v2 = he + kHeBytes;
     put16(he_v2, 0x19); /* STA_REC_HE_V2 */
     put16(he_v2 + 2, kHeV2Bytes);
-    he_v2[8] = 0x40; /* A-MSDU in A-MPDU */
-    he_v2[10] = 0x04; /* 5 GHz 40/80 MHz */
-    he_v2[11] = 0x20; /* LDPC */
-    he_v2[21] = 2;
-    put16(he_v2 + 22, 0xfffau); /* 2SS MCS 0-11 */
+    he_v2[8] = caps.he ? 0x40u : 0u;
+    he_v2[10] = caps.he ? 0x04u : 0u;
+    he_v2[11] = caps.he ? 0x20u : 0u;
+    he_v2[21] = caps.he ? 1u : 0u;
+    put16(he_v2 + 22, caps.he ? 0xfffcu : 0xffffu);
 
     uint8_t *ra = he_v2 + kHeV2Bytes;
     put16(ra, 0x01); /* STA_REC_RA */
     put16(ra + 2, kRaBytes);
     put16(ra + 4, 0x3fc0); /* 5 GHz OFDM legacy rates */
-    ra[6] = 0xff; /* HT MCS 0-7 */
-    ra[7] = 0xff; /* HT MCS 8-15 (2SS) */
+    ra[6] = caps.ht_mcs[0];
+    ra[7] = caps.ht_mcs[1];
 
     uint8_t *st = ra + kRaBytes;
     put16(st, 0x07); /* STA_REC_STATE */
     put16(st + 2, kStateBytes);
     st[8] = 2; /* Associated */
-    st[9] = 2 | (1u << 4); /* 80 MHz | 2SS */
+    st[9] = caps.bw(_width_mhz, _channel) | ((caps.nss() - 1u) << 4);
 
-    if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, ext, sizeof(ext), true)) {
+    if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, ext, sizeof(ext), true,
+                      sta_cmd_timeout_ms, &status) || status != 0) {
       log("WARNING: peer HE/RA STA_REC_UPDATE failed for wcid=" + std::to_string(wcid));
+      return false;
     }
   }
   return true;
@@ -2566,33 +2635,34 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
 
 int MtkDevice::get_or_add_peer_wcid(const uint8_t mac[6]) {
   const int existing = find_peer_wcid(mac);
-  if (existing > 0) return existing;
-
   uint8_t chosen = 0;
-  uint64_t oldest_ts = ~0ULL;
-  for (uint8_t wcid = 1; wcid < kApWcid; wcid++) {
-    if (!_peers[wcid].in_use) {
-      chosen = wcid;
-      break;
-    }
-    if (_peers[wcid].last_used_ms < oldest_ts) {
-      oldest_ts = _peers[wcid].last_used_ms;
-      chosen = wcid;
-    }
+  if (existing > 0) {
+    // A later MIF may refine the PHY. A fresh registration resets WTBL,
+    // so keep live BA sessions intact and use bounded fixed rates meanwhile.
+    const auto &peer = _peers[existing];
+    const auto active = [](const auto &tids) { return std::find(tids.begin(), tids.end(), true) != tids.end(); };
+    if (peer_phy_matches(peer) || active(peer.rx_ba_active) || active(peer.tx_ba_active))
+      return existing;
+    chosen = static_cast<uint8_t>(existing);
+  } else {
+    const auto slot = std::min_element(_peers.begin() + 1, _peers.begin() + kApWcid,
+        [](const PeerEntry &a, const PeerEntry &b) {
+          return a.in_use != b.in_use ? !a.in_use : a.last_used_ms < b.last_used_ms;
+        });
+    chosen = static_cast<uint8_t>(slot - _peers.begin());
   }
   if (chosen == 0 || chosen >= kApWcid) return -1;
 
+  // The first MCU update can replace the old WCID even if the second fails.
+  auto &peer = _peers[chosen];
+  peer = {};
   if (!mcu_register_peer(chosen, mac)) return -1;
 
-  _peers[chosen].in_use = true;
-  std::memcpy(_peers[chosen].mac.data(), mac, 6);
-  _peers[chosen].tx_ba_active.fill(false);
-  _peers[chosen].tx_ba_amsdu.fill(false);
-  _peers[chosen].rx_ba_active.fill(false);
-  _peers[chosen].long_amsdu = false;
-  _peers[chosen].long_amsdu_ask_ms = 0;
-  _peers[chosen].long_guard = {};
-  _peers[chosen].last_used_ms = now_ms();
+  peer.in_use = true;
+  std::memcpy(peer.mac.data(), mac, 6);
+  peer.caps = current_peer_caps(mac);
+  peer.programmed_bw = peer.caps.bw(_width_mhz, _channel);
+  peer.last_used_ms = now_ms();
   log("registered AWDL peer wcid=" + std::to_string(chosen) + " mac=" + mac_str(mac));
   return chosen;
 }
@@ -2600,6 +2670,8 @@ int MtkDevice::get_or_add_peer_wcid(const uint8_t mac[6]) {
 /* The peer is registered with the 3895-byte MPDUs every VHT station takes: its own limit may
  * not be known then. */
 bool MtkDevice::mcu_set_peer_max_mpdu(uint8_t wcid, uint16_t max_mpdu) {
+  if (wcid == 0 || wcid >= kApWcid || !_peers[wcid].in_use || !_peers[wcid].caps.vht) return false;
+  const auto &caps = _peers[wcid].caps;
 #pragma pack(push, 1)
   struct {
     uint8_t bss_idx;
@@ -2624,9 +2696,9 @@ bool MtkDevice::mcu_set_peer_max_mpdu(uint8_t wcid, uint16_t max_mpdu) {
   req.is_tlv_append = 1;
   req.tag = STA_REC_VHT;
   req.len = 16;
-  req.vht_cap = kPeerVhtCap | (max_mpdu >= 11454u ? 2u : max_mpdu >= 7991u ? 1u : 0u);
-  req.rx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
-  req.tx_mcs_map = 0xfffau;
+  req.vht_cap = (caps.vht_cap & ~3u) | (max_mpdu >= 11454u ? 2u : max_mpdu >= 7991u ? 1u : 0u);
+  req.rx_mcs_map = caps.vht_rx_mcs;
+  req.tx_mcs_map = caps.vht_tx_mcs;
   uint32_t status = 0;
   return mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &req, sizeof(req), true, sta_cmd_timeout_ms,
                       &status) &&
@@ -2641,6 +2713,10 @@ bool MtkDevice::use_long_tx_amsdu(const uint8_t mac[6], uint16_t max_mpdu) {
   const int wcid = find_peer_wcid(mac);
   if (wcid <= 0) return false;
   PeerEntry &p = _peers[wcid];
+  if (!peer_rate_ready(p) || !p.caps.vht) return false;
+  const auto limit = p.caps.vht_cap & 3u;
+  if (limit != 1 && limit != 2) return false;
+  if (limit == 1) max_mpdu = kLongAmsduMpdu;
   if (!p.long_amsdu && now_ms() >= p.long_amsdu_ask_ms) {
     p.long_amsdu_ask_ms = now_ms() + 30000;
     p.long_amsdu = mcu_set_peer_max_mpdu(static_cast<uint8_t>(wcid), max_mpdu);
@@ -3323,8 +3399,10 @@ void MtkDevice::kick_tx() {
   }
 }
 
-bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &params, bool kick) {
+bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &requested, bool kick) {
   if (!_dma_running || !frame || len < 16) return false;
+  const TxParams params = (frame[0] & 0x0cu) == 0x08u && !(frame[4] & 1u)
+                              ? peer_tx_params(frame + 4, requested) : requested;
   if (len > (_long_tx_amsdu ? kLongAmsduBytes : static_cast<size_t>(MT_TXD_LEN_MASK))) return false;
 
   /* Check TX ring space before snooping BA management frames so a full ring
@@ -3352,12 +3430,12 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
   bool use_fw_ra = false;
   if (is_qos_data && !multicast && !no_ack) {
     if (uses_infra_tx_ba()) {
-      /* Firmware RA (HE80/VHT80 2SS) once the peer agreed to a Block Ack session. */
+      /* Firmware RA only while the programmed PHY matches the peer. */
       const int peer_wcid = find_peer_wcid(frame + 4);
       if (peer_wcid > 0 && _peers[peer_wcid].tx_ba_active[tid]) {
         wlan_idx = static_cast<uint32_t>(peer_wcid);
-        use_fw_ra = true;
-        use_tx_ba = true;
+        use_fw_ra = peer_rate_ready(_peers[peer_wcid]);
+        use_tx_ba = use_fw_ra;
       }
     } else {
       /* Fallback for non-INFRA Connac2 chip IDs: register the peer on its first
@@ -3366,8 +3444,8 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
       const int peer_wcid = get_or_add_peer_wcid(frame + 4);
       if (peer_wcid > 0) {
         wlan_idx = static_cast<uint32_t>(peer_wcid);
-        use_fw_ra = true;
-        use_tx_ba = _peers[peer_wcid].tx_ba_active[tid];
+        use_fw_ra = peer_rate_ready(_peers[peer_wcid]);
+        use_tx_ba = use_fw_ra && _peers[peer_wcid].tx_ba_active[tid];
       }
     }
   }
@@ -3433,15 +3511,15 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
             field_prep(MT_TXD3_SEQ, (sc >> 4) & 0xfffu) |
             (no_ack ? MT_TXD3_NO_ACK : 0u);
   if (use_fw_ra) {
-    /* Let Connac2 firmware RA select HE80/VHT80 2SS MCS with automatic fallback. */
+    /* Firmware RA is bounded by this peer's STA/WTBL capabilities. */
     txwi[6] = 0;
   } else if (params.is_vht) {
-    txwi[6] = MT_TXD6_FIXED_BW | MT_TXD6_LDPC |
+    txwi[6] = MT_TXD6_FIXED_BW | (current_peer_caps(frame + 4).ldpc(true) ? MT_TXD6_LDPC : 0u) |
               field_prep(MT_TXD6_BW, params.bw) |
               field_prep(MT_TXD6_SGI, params.sgi ? 1u : 0u) |
               field_prep(MT_TXD6_TX_RATE, vht_rate_val(params.mcs, params.nss));
   } else if (params.is_ht) {
-    txwi[6] = MT_TXD6_FIXED_BW | MT_TXD6_LDPC |
+    txwi[6] = MT_TXD6_FIXED_BW | (current_peer_caps(frame + 4).ldpc(false) ? MT_TXD6_LDPC : 0u) |
               field_prep(MT_TXD6_BW, params.bw) |
               field_prep(MT_TXD6_SGI, params.sgi ? 1u : 0u) |
               field_prep(MT_TXD6_TX_RATE, ht_rate_val(params.mcs));
@@ -3816,6 +3894,7 @@ bool MtkDevice::close() {
   _deferred_rx.clear();
   _pending_ba_ops.clear();
   _peers.fill(PeerEntry{});
+  _peer_caps.clear();
   _pending_addba.fill(PendingAddba{});
   _pending_tx_addba.fill(PendingAddba{});
   _tx_ba_tokens.fill(TxTokenSlot{});

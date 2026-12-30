@@ -1300,13 +1300,9 @@ int main(int argc, char **argv) {
                   assigned_qos_seq = true;
                 }
               }
-              /* When HW TX BA is active and client did not specify VHT, use VHT80 2SS MCS 7. */
+              /* ADDBA proves aggregation support, not VHT80 or two receive streams. */
               if (peer_ba_now && !tx_params.is_vht && awdl_channel > 14) {
-                tx_params.is_vht = true;
-                tx_params.bw = (width == 80) ? 2u : ((width == 40) ? 1u : 0u);
-                tx_params.mcs = 7u;
-                tx_params.nss = 2u;
-                tx_params.sgi = true;
+                tx_params = dev.peer_tx_params(frame + 4, tx_params, true);
               }
               if (amsdu_frames) {
                 if (peers.has_known_schedule(frame + 4, now)) {
@@ -1417,6 +1413,7 @@ int main(int argc, char **argv) {
         rx_ambient++;
       }
       const uint64_t heard = now_us();
+      dev.note_peer_caps(f.data, f.len);
       /* awdld and the send gate see the second channel as AWDL's in the phone's sequence. */
       mtk::RxFrame seen = f;
       if (alt_ch && awdl::is_awdl_action(f.data, f.len) &&

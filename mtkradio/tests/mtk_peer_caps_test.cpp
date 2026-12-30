@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#undef NDEBUG
+#include "mtk_dev.h"
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+namespace mtk {
+struct MtkPeerCapsTest {
+  static void check_reuse(MtkDevice &device, const uint8_t mac[6], const uint8_t replacement[6]) {
+    for (uint8_t i = 1; i < MtkDevice::kApWcid; ++i) {
+      device._peers[i].in_use = true;
+      device._peers[i].last_used_ms = i;
+    }
+    auto &peer = device._peers[1];
+    std::memcpy(peer.mac.data(), mac, 6);
+    peer.caps = device.current_peer_caps(mac);
+    peer.programmed_bw = peer.caps.bw(device.width_mhz(), device.channel());
+    peer.tx_ba_active[0] = peer.tx_ba_amsdu[0] = true;
+    assert(device.peer_tx_ba_active(mac) && device.peer_tx_ba_amsdu(mac));
+    device._channel = 6;
+    assert(!device.peer_tx_ba_active(mac) && !device.peer_tx_ba_amsdu(mac));
+    assert(device.get_or_add_peer_wcid(mac) == 1); // Don't reset an active BA session.
+    device._channel = 149;
+    assert(device.peer_tx_ba_active(mac));
+    peer.last_used_ms = 1;
+    // The unopened proxy fails the WTBL update. Neither peer may own this WCID.
+    assert(device.get_or_add_peer_wcid(replacement) < 0);
+    assert(device.find_peer_wcid(mac) < 0 && device.find_peer_wcid(replacement) < 0);
+    assert(!device.peer_tx_ba_active(mac) && !device.peer_tx_ba_amsdu(mac));
+
+    // No BA sessions left. Now an outdated PHY must be reprogrammed, not reused.
+    peer.in_use = true;
+    std::memcpy(peer.mac.data(), mac, 6);
+    assert(device.get_or_add_peer_wcid(mac) < 0 && !peer.in_use);
+  }
+};
+} // namespace mtk
+
+namespace {
+constexpr uint8_t phone[] = {2, 0x10, 0x20, 0x30, 0x40, 0x50};
+constexpr uint8_t modern[] = {2, 0x10, 0x20, 0x30, 0x40, 0x60};
+std::vector<uint8_t> frame(const uint8_t mac[6]) {
+  std::vector<uint8_t> f(40);
+  f[0] = 0xd0;
+  std::memcpy(f.data() + 10, mac, 6);
+  const uint8_t action[] = {0x7f, 0, 0x17, 0xf2, 8};
+  std::memcpy(f.data() + 24, action, sizeof(action));
+  return f;
+}
+void tlv(std::vector<uint8_t> &f, uint8_t kind, std::initializer_list<uint8_t> value) {
+  f.push_back(kind); f.push_back(static_cast<uint8_t>(value.size())); f.push_back(0);
+  f.insert(f.end(), value);
+}
+std::vector<uint8_t> old_phone() {
+  auto f = frame(phone);
+  // iPhone 5s / iOS 10.3.3 payload captured through the radio. MACs are synthetic.
+  tlv(f, 7, {0, 0, 0x6e, 1, 0x19, 0xff, 0, 0});
+  return f;
+}
+std::vector<uint8_t> modern_phone() {
+  auto f = frame(modern);
+  // iPhone 15 Pro HT and VHT payloads from the same capture.
+  tlv(f, 7, {0, 0, 0x6f, 0, 0x1f, 0xff, 0xff, 0, 0});
+  tlv(f, 17, {0xbf, 12, 0x36, 0, 0x80, 3, 0xfa, 0xff, 0, 0, 0xfa, 0xff, 0, 0});
+  return f;
+}
+}
+
+int main() {
+  mtk::AwdlPeerCapsCache cache;
+  auto old = old_phone(), current = modern_phone();
+  assert(cache.note(old.data(), old.size(), 1));
+  auto caps = cache.get(phone);
+  assert(caps.ht && !caps.vht && !caps.he && caps.nss() == 1);
+  assert(caps.bw(80, 149) == 1 && caps.bw(20, 149) == 0);
+  assert(!caps.ldpc(false) && caps.ampdu == 0x19);
+  assert(caps.ht_ampdu(true) == 0x19 && caps.ht_ampdu(false) == 0x19);
+  assert(cache.note(current.data(), current.size(), 2));
+  assert(cache.get(modern).vht && cache.get(modern).nss() == 2);
+  assert(cache.get(modern).ht_ampdu(true) == 0x1f && cache.get(modern).ht_ampdu(false) == 0x1d);
+  assert(cache.get(modern).bw(80, 149) == 2 && cache.get(phone) == caps);
+  const auto band = cache.get(modern).on_channel(6);
+  assert(band.ht && !band.vht && !band.he && band.bw(80, 6) == 0);
+  assert(cache.get(modern).on_channel(149) == cache.get(modern));
+
+  // The captured iPhone 15 Pro action frames end in eight zero bytes after
+  // the last TLV. A non-zero partial header must still reject the whole update.
+  auto padded = current;
+  padded.insert(padded.end(), 8, 0);
+  mtk::AwdlPeerCapsUpdate parsed;
+  assert(mtk::parse_awdl_peer_caps(padded.data(), padded.size(), parsed));
+  assert(parsed.caps == cache.get(modern));
+  padded.back() = 1;
+  assert(!mtk::parse_awdl_peer_caps(padded.data(), padded.size(), parsed));
+
+  // An HT-only PSF must not erase VHT learned from a MIF.
+  auto partial = frame(modern);
+  tlv(partial, 7, {0, 0, 0x6f, 0, 0x1f, 0xff, 0xff, 0, 0});
+  cache.note(partial.data(), partial.size(), 3);
+  assert(cache.get(modern).vht);
+  auto broken = old;
+  broken.push_back(17); broken.push_back(14); broken.push_back(0);
+  assert(!cache.note(broken.data(), broken.size(), 4));
+  assert(cache.get(phone) == caps);
+  for (size_t n = 0; n < old.size(); ++n) {
+    mtk::AwdlPeerCapsUpdate update;
+    assert(!mtk::parse_awdl_peer_caps(old.data(), n, update));
+  }
+
+  // Production rate selection, without opening or touching any hardware.
+  mtk::MtkDevice device([](const std::string &) {});
+  device.note_peer_caps(old.data(), old.size());
+  device.note_peer_caps(current.data(), current.size());
+  mtk::TxParams requested;
+  requested.is_vht = true; requested.bw = 2; requested.nss = 2; requested.mcs = 9; requested.sgi = true;
+  auto tx = device.peer_tx_params(phone, requested);
+  assert(tx.is_ht && !tx.is_vht && tx.mcs == 7 && tx.nss == 1 && tx.bw == 1);
+  auto vht = device.peer_tx_params(modern, requested);
+  assert(vht.is_vht && vht.mcs == 9 && vht.nss == 2 && vht.bw == 2);
+  auto slow = requested;
+  slow.bw = 0;
+  assert(device.peer_tx_params(modern, slow).mcs == 8);
+  slow.mcs = 2;
+  assert(device.peer_tx_params(phone, slow).mcs == 2);
+  auto automatic = device.peer_tx_params(phone, {}, true);
+  assert(automatic.is_ht && !automatic.is_vht && automatic.nss == 1 && automatic.bw == 1);
+  uint8_t unknown[6] = {2, 3, 4, 5, 6, 7};
+  auto legacy = device.peer_tx_params(unknown, requested);
+  assert(!legacy.is_ht && !legacy.is_vht && legacy.rate_mbps == 6);
+
+  auto one = frame(unknown);
+  tlv(one, 17, {0xbf, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0});
+  device.note_peer_caps(one.data(), one.size());
+  auto narrow = device.peer_tx_params(unknown, requested);
+  assert(narrow.is_vht && narrow.nss == 1 && narrow.mcs == 7 && !narrow.sgi);
+  // Extended flags follow the indicated optional fields, not a fixed byte.
+  auto he = frame(phone);
+  tlv(he, 12, {0, 0x80, 0, 1});
+  assert(cache.note(he.data(), he.size(), 5));
+  assert(cache.get(phone).he && cache.get(phone).ht);
+  assert(!cache.get(phone).on_channel(149).he);
+  auto variable = frame(phone);
+  std::vector<uint8_t> body(36);
+  body[0] = 0x17; body[1] = 0x93; // all known optional fields + options + extended flags
+  body[14] = 1; // part of the infrastructure BSSID, not HE
+  body[29] = 3; // UMI options length; extended flags are at offset 34
+  variable.insert(variable.end(), {12, 36, 0});
+  variable.insert(variable.end(), body.begin(), body.end());
+  assert(cache.note(variable.data(), variable.size(), 6));
+  assert(!cache.get(phone).he);
+  body[29] = 0xff;
+  std::copy(body.begin(), body.end(), variable.begin() + 43);
+  assert(!cache.note(variable.data(), variable.size(), 7));
+  assert(!cache.get(phone).he);
+  auto he_modern = frame(modern);
+  tlv(he_modern, 12, {0, 0x80, 0x7d, 0x19});
+  assert(cache.note(he_modern.data(), he_modern.size(), 8));
+  assert(cache.get(modern).on_channel(149).he && !cache.get(modern).on_channel(6).he);
+  // With the cache full, a refresh protects just that peer from eviction.
+  for (size_t i = 2; i < mtk::AwdlPeerCapsCache::kCapacity; ++i) {
+    auto other = old;
+    other[15] = static_cast<uint8_t>(i);
+    assert(cache.note(other.data(), other.size(), 10 + i));
+  }
+  assert(!cache.note(old.data(), old.size(), 100));
+  assert(cache.note(one.data(), one.size(), 101));
+  assert(cache.get(phone).ht && !cache.get(modern).vht && cache.get(unknown).vht);
+  cache.clear();
+  assert(!cache.get(phone).ht && !cache.get(unknown).vht);
+  mtk::MtkPeerCapsTest::check_reuse(device, modern, phone);
+  std::puts("mtk_peer_caps_test: captured legacy/modern peers, malformed TLVs and per-peer rates passed");
+}

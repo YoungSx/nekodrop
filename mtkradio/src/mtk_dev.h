@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "mtk_caps.h"
+#include "awdl_peer_caps.h"
 #include "mtk_dma.h"
 #include "mtk_regs.h"
 #include "proxy.h"
@@ -114,6 +115,8 @@ public:
   bool peer_tx_ba_active(const uint8_t mac[6], uint8_t tid = 0) const;
   bool peer_tx_ba_amsdu(const uint8_t mac[6], uint8_t tid = 0) const;
   bool peer_rx_ba_active(const uint8_t mac[6], uint8_t tid = 0) const;
+  void note_peer_caps(const uint8_t *frame, size_t len);
+  TxParams peer_tx_params(const uint8_t mac[6], const TxParams &requested, bool prefer_ht = false) const;
 
   /* Second own address (own MAC 1, BSS 1) for the concurrent Wi-Fi station. */
   bool set_station_identity(const uint8_t addr[6], const uint8_t bssid[6]);
@@ -183,6 +186,7 @@ public:
   bool use_long_tx_amsdu(const uint8_t mac[6], uint16_t max_mpdu);
 
 private:
+  friend struct MtkPeerCapsTest;
   friend struct MtkRecoveryTest;
   uint32_t translate_addr(uint32_t addr);
   uint32_t remap_l1(uint32_t addr);
@@ -260,6 +264,8 @@ private:
   struct PeerEntry {
     bool in_use = false;
     std::array<uint8_t, 6> mac{};
+    AwdlPeerCaps caps;
+    uint8_t programmed_bw = 0;
     std::array<bool, 8> tx_ba_active{};
     std::array<bool, 8> tx_ba_amsdu{};
     std::array<bool, 8> rx_ba_active{};
@@ -268,6 +274,9 @@ private:
     LongAmsduGuard long_guard;
     uint64_t last_used_ms = 0;
   };
+  bool peer_phy_matches(const PeerEntry &peer) const;
+  bool peer_rate_ready(const PeerEntry &peer) const;
+  AwdlPeerCaps current_peer_caps(const uint8_t mac[6]) const { return _peer_caps.get(mac).on_channel(_channel); }
   struct TxTokenSlot {
     bool in_flight = false;
     uint8_t long_amsdu_wcid = 0; /* the peer, for a long A-MSDU */
@@ -343,6 +352,7 @@ private:
   Ring _rx_data;
 
   std::array<PeerEntry, MT792X_WTBL_RESERVED> _peers{}; /* slots 1..18 */
+  AwdlPeerCapsCache _peer_caps;
   std::array<PendingAddbaEntry, 32> _pending_addba{};
   std::array<PendingAddbaEntry, 32> _pending_tx_addba{};
   std::deque<PendingBaOp> _pending_ba_ops;
