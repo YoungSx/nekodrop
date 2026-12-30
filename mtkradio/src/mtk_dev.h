@@ -105,7 +105,8 @@ public:
 
   /* Starts raw 802.11 monitor/AWDL reception and hardware ACK for `address`. */
   bool start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t address[6]);
-  /* AWDL home PHY stays independent of temporary station/scan channel visits. */
+  /* Record the AWDL home PHY without tuning hardware (use set_channel for that).
+   * Channels <= 14 always use 20 MHz, regardless of the supplied width. */
   void set_awdl_channel(uint8_t channel, unsigned width_mhz);
   bool set_channel(uint8_t channel, unsigned width_mhz, uint8_t switch_reason = CH_SWITCH_NORMAL);
   /* Stage-1 soft RX re-arm (SET_RX_PATH + CHANNEL_SWITCH + RX filter + ring doorbells). */
@@ -257,6 +258,7 @@ private:
   static std::array<uint8_t, 68> build_peer_rate_update(
       uint8_t wcid, const AwdlPeerCaps &caps, uint8_t ht_ampdu);
   bool update_peer_phy(uint8_t wcid);
+  bool peer_phy_update_due(uint8_t wcid, uint64_t now) const;
   void flush_peer_phy_updates();
   bool mcu_register_peer(uint8_t wcid, const uint8_t mac[6]);
   bool mcu_set_rx_ba(uint8_t wcid, const uint8_t mac[6], uint8_t tid, uint16_t ssn,
@@ -276,6 +278,7 @@ private:
     uint8_t programmed_bw = 0;
     bool phy_dirty = false;
     uint64_t phy_retry_ms = 0;
+    uint8_t phy_attempts = 0;
     std::array<bool, 8> tx_ba_active{};
     std::array<bool, 8> tx_ba_amsdu{};
     std::array<bool, 8> rx_ba_active{};
@@ -298,6 +301,7 @@ private:
   }
   struct TxTokenSlot {
     bool in_flight = false;
+    uint8_t wcid = 0; /* owner of every BA frame, including short MPDUs */
     uint8_t long_amsdu_wcid = 0; /* the peer, for a long A-MSDU */
     uint64_t ts_ms = 0;
   };
@@ -315,6 +319,7 @@ private:
   static constexpr uint16_t kTxNonBaTokenBase =
       kTxBaTokenBase + static_cast<uint16_t>(kTxBaTokenSlots);
   static constexpr uint64_t kTxTokenTimeoutMs = 300u;
+  static constexpr uint8_t kPeerPhyMaxAttempts = 3;
   static constexpr size_t kTxFirstSegBytes = 4092u; /* a TXP segment holds at most 4095 */
   using PendingAddba = PendingAddbaEntry;
   struct PendingBaOp {

@@ -2135,8 +2135,15 @@ bool MtkDevice::start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t
 }
 
 void MtkDevice::set_awdl_channel(uint8_t channel, unsigned width_mhz) {
+  width_mhz = channel <= 14 ? 20u : width_mhz;
+  if (_awdl_channel != channel || _awdl_width_mhz != width_mhz) {
+    for (auto &peer : _peers) {
+      peer.phy_attempts = 0;
+      peer.phy_retry_ms = 0;
+    }
+  }
   _awdl_channel = channel;
-  _awdl_width_mhz = channel <= 14 ? 20u : width_mhz;
+  _awdl_width_mhz = width_mhz;
 }
 
 bool MtkDevice::refresh_rx_path() {
@@ -2349,6 +2356,13 @@ void MtkDevice::note_peer_caps(const uint8_t *frame, size_t len) {
               return peer.in_use && !std::memcmp(peer.mac.data(), mac, 6);
             });
       })) return;
+  // A new capability revision gets its own bounded update attempts.
+  for (auto &peer : _peers) {
+    if (peer.in_use && !std::memcmp(peer.mac.data(), frame + 10, 6)) {
+      peer.phy_attempts = 0;
+      peer.phy_retry_ms = 0;
+    }
+  }
   const auto caps = awdl_peer_caps(frame + 10);
   log("AWDL peer PHY " + mac_str(frame + 10) + ": HT=" + std::to_string(caps.ht) +
       " VHT=" + std::to_string(caps.vht) + " HE=" + std::to_string(caps.he) +
@@ -2701,7 +2715,7 @@ std::array<uint8_t, 68> MtkDevice::build_peer_rate_update(
 }
 
 bool MtkDevice::update_peer_phy(uint8_t wcid) {
-  if (wcid == 0 || wcid >= kApWcid || !_peers[wcid].in_use) return false;
+  if (!peer_phy_update_due(wcid, now_ms())) return false;
   auto &peer = _peers[wcid];
   const auto caps = awdl_peer_caps(peer.mac.data());
   const uint8_t bandwidth = awdl_peer_bw(caps);
@@ -2709,29 +2723,44 @@ bool MtkDevice::update_peer_phy(uint8_t wcid) {
   const auto rates = build_peer_rate_update(wcid, caps, ampdu);
   const auto phy = build_peer_phy_update(wcid, caps, bandwidth, ampdu);
   peer.phy_dirty = true;
+  ++peer.phy_attempts;
   uint32_t status = 0;
   if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, rates.data(), rates.size(), true,
                     sta_cmd_timeout_ms, &status) || status != 0 ||
       !mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, phy.data(), phy.size(), true,
                     sta_cmd_timeout_ms, &status) || status != 0) {
-    peer.phy_retry_ms = now_ms() + 1000;
+    peer.phy_retry_ms = now_ms() + (1000u << (peer.phy_attempts - 1u));
+    if (peer.phy_attempts == kPeerPhyMaxAttempts)
+      log("peer PHY update failed three times for wcid=" + std::to_string(wcid) +
+          "; retaining BA with fixed rates until capabilities change");
     return false;
   }
   peer.caps = caps;
   peer.programmed_bw = bandwidth;
   peer.phy_dirty = false;
+  peer.phy_attempts = 0;
+  peer.phy_retry_ms = 0;
   peer.long_amsdu = false;
   peer.long_amsdu_ask_ms = 0;
   return true;
 }
 
+bool MtkDevice::peer_phy_update_due(uint8_t wcid, uint64_t now) const {
+  if (wcid == 0 || wcid >= kApWcid) return false;
+  const auto &peer = _peers[wcid];
+  if (!peer.in_use || peer_phy_matches(peer) || peer.phy_attempts >= kPeerPhyMaxAttempts ||
+      now < peer.phy_retry_ms) return false;
+  // Only this peer's MPDUs depend on the rate table being updated.
+  return std::none_of(_tx_ba_tokens.begin(), _tx_ba_tokens.end(), [=](const TxTokenSlot &slot) {
+    return slot.in_flight && slot.wcid == wcid;
+  });
+}
+
 void MtkDevice::flush_peer_phy_updates() {
-  // In-flight A-MSDUs still depend on the old MPDU limits in WTBL.
-  if (!_dma_running || _tx_ba_in_flight != 0) return;
+  if (!_dma_running) return;
   const uint64_t now = now_ms();
   for (uint8_t wcid = 1; wcid < kApWcid; ++wcid) {
-    auto &peer = _peers[wcid];
-    if (!peer.in_use || peer_phy_matches(peer) || now < peer.phy_retry_ms) continue;
+    if (!peer_phy_update_due(wcid, now)) continue;
     // MCU commands can drain more RX frames. Apply one update only after the
     // outer RX loops have finished, with a bounded retry after partial failure.
     (void)update_peer_phy(wcid);
@@ -3576,6 +3605,7 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &reque
     }
     if (!found) return false;
     _tx_ba_tokens[ba_slot].in_flight = true;
+    _tx_ba_tokens[ba_slot].wcid = static_cast<uint8_t>(wlan_idx);
     _tx_ba_tokens[ba_slot].ts_ms = now_ms();
     _tx_ba_tokens[ba_slot].long_amsdu_wcid =
         (len > kPairAmsduBytes && wlan_idx < MT792X_WTBL_RESERVED)
@@ -3834,6 +3864,7 @@ void MtkDevice::handle_tx_free(const uint8_t *data, size_t len) { /* mt7921_mac_
       const size_t slot = static_cast<size_t>(msdu - kTxBaTokenBase);
       if (_tx_ba_tokens[slot].in_flight) {
         _tx_ba_tokens[slot].in_flight = false;
+        _tx_ba_tokens[slot].wcid = 0;
         const uint8_t wcid = _tx_ba_tokens[slot].long_amsdu_wcid;
         _tx_ba_tokens[slot].long_amsdu_wcid = 0;
         if (_tx_ba_in_flight > 0) --_tx_ba_in_flight;
@@ -3851,6 +3882,7 @@ void MtkDevice::reap_tx_tokens(uint64_t now) {
   for (auto &slot : _tx_ba_tokens) {
     if (slot.in_flight && now >= slot.ts_ms && (now - slot.ts_ms) >= kTxTokenTimeoutMs) {
       slot.in_flight = false;
+      slot.wcid = 0;
       const uint8_t wcid = slot.long_amsdu_wcid;
       slot.long_amsdu_wcid = 0;
       if (_tx_ba_in_flight > 0) --_tx_ba_in_flight;

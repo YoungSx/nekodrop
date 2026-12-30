@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #undef NDEBUG
 #include "mtk_dev.h"
+#include "mtk_platform.h"
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -152,6 +153,116 @@ struct MtkPeerCapsTest {
     peer.caps = caps;
     peer.programmed_bw = device.awdl_peer_bw(caps);
     assert(!device.peer_rate_ready(peer)); // An unverified partial update is still disabled.
+  }
+  static void check_phy_quiescence(const std::vector<uint8_t> &action) {
+    MtkDevice device([](const std::string &) {});
+    auto &peer = device._peers[1];
+    peer.in_use = true;
+    std::memcpy(peer.mac.data(), action.data() + 10, 6);
+    peer.rx_ba_active[0] = peer.tx_ba_active[0] = true;
+    device.note_peer_caps(action.data(), action.size());
+    assert(!device.peer_phy_update_due(0, 0));
+    assert(!device.peer_phy_update_due(MtkDevice::kApWcid, 0));
+    assert(!device.peer_phy_update_due(2, 0));
+
+    // A continuously sending second peer must not starve this peer's update.
+    auto &other = device._tx_ba_tokens[0];
+    other.in_flight = true;
+    other.wcid = 2;
+    other.ts_ms = 1200;
+    device._tx_ba_in_flight = 1;
+    assert(device.peer_phy_update_due(1, 0));
+    // A full one-slot MCU ring rejects enqueue before any descriptor or I/O.
+    device._tx_mcu.count = 1;
+    device._dma_running = true;
+    device.flush_peer_phy_updates();
+    device._dma_running = false;
+    assert(peer.phy_attempts == 1 && peer.phy_dirty);
+    peer.phy_retry_ms = 0;
+    peer.phy_attempts = 0;
+
+    // Short BA MPDUs need the same quiescence as long A-MSDUs.
+    auto &target = device._tx_ba_tokens[1];
+    target.in_flight = true;
+    target.wcid = 1;
+    target.long_amsdu_wcid = 0;
+    device._tx_ba_in_flight = 2;
+    assert(!device.peer_phy_update_due(1, 0));
+    assert(!device.update_peer_phy(1) && peer.phy_attempts == 0);
+    const std::array<uint32_t, 3> completion = {
+        field_prep(MT_TX_FREE_MSDU_CNT, 1), 0,
+        field_prep(MT_TX_FREE_MSDU_ID, MtkDevice::kTxBaTokenBase + 1)};
+    device.handle_tx_free(reinterpret_cast<const uint8_t *>(completion.data()), sizeof(completion));
+    assert(!target.in_flight && target.wcid == 0);
+    assert(other.in_flight && device._tx_ba_in_flight == 1);
+    assert(device.peer_phy_update_due(1, 0));
+
+    target.in_flight = true;
+    target.wcid = 1;
+    target.ts_ms = 1000;
+    device._tx_ba_in_flight = 2;
+    device.reap_tx_tokens(1000 + MtkDevice::kTxTokenTimeoutMs - 1);
+    assert(!device.peer_phy_update_due(1, 0));
+    device.reap_tx_tokens(1000 + MtkDevice::kTxTokenTimeoutMs);
+    assert(!target.in_flight && target.wcid == 0);
+    assert(other.in_flight && device._tx_ba_in_flight == 1);
+    assert(device.peer_phy_update_due(1, 0));
+    assert(peer.rx_ba_active[0] && peer.tx_ba_active[0]);
+  }
+  static void check_phy_retry_limit(const std::vector<uint8_t> &action) {
+    unsigned exhausted = 0;
+    MtkDevice device([&](const std::string &message) {
+      if (message.find("retaining BA with fixed rates") != std::string::npos) ++exhausted;
+    });
+    auto &peer = device._peers[1];
+    peer.in_use = true;
+    std::memcpy(peer.mac.data(), action.data() + 10, 6);
+    peer.rx_ba_active[0] = peer.tx_ba_active[0] = peer.tx_ba_amsdu[0] = true;
+    device.note_peer_caps(action.data(), action.size());
+    const auto original = peer.caps;
+    for (unsigned attempt = 1; attempt <= MtkDevice::kPeerPhyMaxAttempts; ++attempt) {
+      const uint64_t before = plat::now_ms();
+      assert(!device.update_peer_phy(1)); // DMA is disabled: no firmware command can be sent.
+      const uint64_t after = plat::now_ms();
+      const uint64_t delay = 1000u << (attempt - 1u);
+      assert(peer.phy_attempts == attempt && peer.phy_dirty && peer.caps == original);
+      assert(peer.phy_retry_ms >= before + delay && peer.phy_retry_ms <= after + delay);
+      assert(!device.peer_phy_update_due(1, peer.phy_retry_ms - 1));
+      assert(device.peer_phy_update_due(1, peer.phy_retry_ms) ==
+             (attempt < MtkDevice::kPeerPhyMaxAttempts));
+      // Test the blocked retry without waiting on wall-clock sleeps.
+      assert(!device.update_peer_phy(1) && peer.phy_attempts == attempt);
+      peer.phy_retry_ms = 0;
+    }
+    assert(exhausted == 1);
+    assert(!device.peer_phy_update_due(1, plat::now_ms() + 60000));
+    assert(!device.update_peer_phy(1) && peer.phy_attempts == MtkDevice::kPeerPhyMaxAttempts);
+    assert(exhausted == 1 && !device.peer_rate_ready(peer));
+    assert(peer.rx_ba_active[0] && peer.tx_ba_active[0] && peer.tx_ba_amsdu[0]);
+
+    // Identical announcements and home settings must not restart exhausted retries.
+    device.note_peer_caps(action.data(), action.size());
+    device.set_awdl_channel(149, 80);
+    assert(peer.phy_attempts == MtkDevice::kPeerPhyMaxAttempts);
+    auto changed = action;
+    changed[45] ^= 1u; // Revise the advertised HT capability.
+    device.note_peer_caps(changed.data(), changed.size());
+    assert(peer.phy_attempts == 0 && peer.phy_retry_ms == 0);
+    assert(device.peer_phy_update_due(1, 0));
+
+    peer.phy_attempts = MtkDevice::kPeerPhyMaxAttempts;
+    peer.phy_retry_ms = 60000;
+    device.set_awdl_channel(149, 20);
+    assert(peer.phy_attempts == 0 && peer.phy_retry_ms == 0);
+    assert(device.peer_phy_update_due(1, 0));
+    peer.phy_attempts = MtkDevice::kPeerPhyMaxAttempts;
+    peer.phy_retry_ms = 60000;
+    device.set_awdl_channel(6, 80);
+    assert(peer.phy_attempts == 0 && peer.phy_retry_ms == 0);
+    assert(device._awdl_width_mhz == 20 && device._channel == 149 && device._width_mhz == 80);
+    peer.phy_attempts = MtkDevice::kPeerPhyMaxAttempts;
+    device.set_awdl_channel(6, 40);
+    assert(peer.phy_attempts == MtkDevice::kPeerPhyMaxAttempts); // Same effective 20 MHz.
   }
   static void check_full_ba_table(const uint8_t replacement[6]) {
     MtkDevice device([](const std::string &) {});
@@ -318,6 +429,8 @@ int main() {
   mtk::MtkPeerCapsTest::check_channel_hops(current);
   mtk::MtkPeerCapsTest::check_cache_flood(current);
   mtk::MtkPeerCapsTest::check_late_caps(current);
+  mtk::MtkPeerCapsTest::check_phy_quiescence(current);
+  mtk::MtkPeerCapsTest::check_phy_retry_limit(current);
   mtk::MtkPeerCapsTest::check_full_ba_table(phone);
   mtk::MtkPeerCapsTest::check_reuse(device, modern, phone);
   std::puts("mtk_peer_caps_test: captured legacy/modern peers, malformed TLVs and per-peer rates passed");
