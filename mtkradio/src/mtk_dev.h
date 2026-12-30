@@ -254,6 +254,10 @@ private:
   bool mcu_set_peer_max_mpdu(uint8_t wcid, uint16_t max_mpdu);
   static std::array<uint8_t, 104> build_peer_phy_update(
       uint8_t wcid, const AwdlPeerCaps &caps, uint8_t bandwidth, uint8_t ht_ampdu);
+  static std::array<uint8_t, 68> build_peer_rate_update(
+      uint8_t wcid, const AwdlPeerCaps &caps, uint8_t ht_ampdu);
+  bool update_peer_phy(uint8_t wcid);
+  void flush_peer_phy_updates();
   bool mcu_register_peer(uint8_t wcid, const uint8_t mac[6]);
   bool mcu_set_rx_ba(uint8_t wcid, const uint8_t mac[6], uint8_t tid, uint16_t ssn,
                      uint16_t winsize, bool amsdu, bool enable);
@@ -270,6 +274,8 @@ private:
     std::array<uint8_t, 6> mac{};
     AwdlPeerCaps caps;
     uint8_t programmed_bw = 0;
+    bool phy_dirty = false;
+    uint64_t phy_retry_ms = 0;
     std::array<bool, 8> tx_ba_active{};
     std::array<bool, 8> tx_ba_amsdu{};
     std::array<bool, 8> rx_ba_active{};

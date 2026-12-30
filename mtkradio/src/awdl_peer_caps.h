@@ -141,6 +141,10 @@ class AwdlPeerCapsCache {
     return {};
   }
   bool note(const uint8_t *frame, size_t len, uint64_t now) {
+    return note(frame, len, now, [](const uint8_t *) { return false; });
+  }
+  template <class Preserve>
+  bool note(const uint8_t *frame, size_t len, uint64_t now, Preserve preserve) {
     static constexpr uint8_t bssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
     if (!frame || len < 40 || std::memcmp(frame + 16, bssid, sizeof(bssid))) return false;
     AwdlPeerCapsUpdate update;
@@ -148,9 +152,11 @@ class AwdlPeerCapsCache {
     Entry *slot = nullptr;
     for (auto &e : entries) if (e.used && !std::memcmp(e.mac.data(), frame + 10, 6)) { slot = &e; break; }
     if (!slot) {
-      slot = &*std::min_element(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
-        return a.used != b.used ? !a.used : a.heard < b.heard;
-      });
+      for (auto &e : entries) {
+        if (!e.used) { slot = &e; break; }
+        if (!preserve(e.mac.data()) && (!slot || e.heard < slot->heard)) slot = &e;
+      }
+      if (!slot) return false;
       *slot = {};
       slot->used = true;
       std::memcpy(slot->mac.data(), frame + 10, 6);

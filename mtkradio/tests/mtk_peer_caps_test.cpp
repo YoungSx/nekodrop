@@ -104,6 +104,68 @@ struct MtkPeerCapsTest {
     const auto tx = device.peer_tx_params(mac, requested);
     assert(tx.is_ht && !tx.is_vht && tx.bw == 0);
   }
+  static void check_cache_flood(const std::vector<uint8_t> &action) {
+    MtkDevice device([](const std::string &) {});
+    const uint8_t *mac = action.data() + 10;
+    device.note_peer_caps(action.data(), action.size());
+    auto &peer = device._peers[1];
+    peer.in_use = true;
+    std::memcpy(peer.mac.data(), mac, 6);
+    peer.caps = device.awdl_peer_caps(mac);
+    peer.programmed_bw = device.awdl_peer_bw(peer.caps);
+    peer.tx_ba_active[0] = peer.tx_ba_amsdu[0] = true;
+    const auto expected = peer.caps;
+    for (unsigned i = 0; i < AwdlPeerCapsCache::kCapacity * 3; ++i) {
+      auto unknown = action;
+      unknown[10] = 0x04;
+      unknown[15] = static_cast<uint8_t>(i);
+      device.note_peer_caps(unknown.data(), unknown.size());
+    }
+    assert(device.awdl_peer_caps(mac) == expected);
+    assert(device.peer_tx_ba_active(mac) && device.peer_tx_ba_amsdu(mac));
+  }
+  static void check_late_caps(const std::vector<uint8_t> &action) {
+    MtkDevice device([](const std::string &) {});
+    const uint8_t *mac = action.data() + 10;
+    auto &peer = device._peers[1];
+    peer.in_use = true;
+    std::memcpy(peer.mac.data(), mac, 6);
+    peer.rx_ba_active[0] = peer.tx_ba_active[0] = peer.tx_ba_amsdu[0] = true;
+    device.note_peer_caps(action.data(), action.size());
+    const auto caps = device.awdl_peer_caps(mac);
+    assert(caps.vht && !device.peer_phy_matches(peer));
+    const auto rates = MtkDevice::build_peer_rate_update(1, caps, caps.ht_ampdu(true));
+    assert(rates[1] == 1 && caps_le16(rates.data() + 2) == 3);
+    assert(caps_le16(rates.data() + 8) == STA_REC_HT);
+    assert(caps_le16(rates.data() + 16) == STA_REC_VHT);
+    assert(caps_le16(rates.data() + 24) == caps.vht_rx_mcs);
+    assert(caps_le16(rates.data() + 32) == STA_REC_WTBL);
+    assert(rates[37] == WTBL_SET && caps_le16(rates.data() + 38) == 2);
+    assert(caps_le16(rates.data() + 44) == WTBL_HT);
+    assert(caps_le16(rates.data() + 56) == WTBL_VHT);
+    // The unopened proxy causes update failure. A retry must remain pending
+    // while host RX/TX BA windows and WCID ownership are kept intact.
+    assert(!device.update_peer_phy(1));
+    assert(peer.in_use && peer.phy_dirty && peer.phy_retry_ms > 0);
+    assert(peer.rx_ba_active[0] && peer.tx_ba_active[0] && peer.tx_ba_amsdu[0]);
+    assert(!device.peer_rate_ready(peer));
+    peer.caps = caps;
+    peer.programmed_bw = device.awdl_peer_bw(caps);
+    assert(!device.peer_rate_ready(peer)); // An unverified partial update is still disabled.
+  }
+  static void check_full_ba_table(const uint8_t replacement[6]) {
+    MtkDevice device([](const std::string &) {});
+    for (uint8_t wcid = 1; wcid < MtkDevice::kApWcid; ++wcid) {
+      auto &peer = device._peers[wcid];
+      peer.in_use = true;
+      peer.mac = {2, 1, 2, 3, 4, wcid};
+      peer.tx_ba_active[0] = true;
+    }
+    assert(device.get_or_add_peer_wcid(replacement) < 0);
+    assert(!device._proxy.failed()); // No firmware I/O when every slot has live BA.
+    for (uint8_t wcid = 1; wcid < MtkDevice::kApWcid; ++wcid)
+      assert(device._peers[wcid].in_use && device._peers[wcid].tx_ba_active[0]);
+  }
 };
 } // namespace mtk
 
@@ -254,6 +316,9 @@ int main() {
   assert(mtk::parse_awdl_peer_caps(current.data(), current.size(), modern_update));
   mtk::MtkPeerCapsTest::check_phy_update(modern_update.caps, caps);
   mtk::MtkPeerCapsTest::check_channel_hops(current);
+  mtk::MtkPeerCapsTest::check_cache_flood(current);
+  mtk::MtkPeerCapsTest::check_late_caps(current);
+  mtk::MtkPeerCapsTest::check_full_ba_table(phone);
   mtk::MtkPeerCapsTest::check_reuse(device, modern, phone);
   std::puts("mtk_peer_caps_test: captured legacy/modern peers, malformed TLVs and per-peer rates passed");
 }

@@ -2286,7 +2286,7 @@ bool MtkDevice::send_sniffer(bool enable) {
 
 bool MtkDevice::peer_phy_matches(const PeerEntry &peer) const {
   const auto caps = awdl_peer_caps(peer.mac.data());
-  return peer.caps == caps && peer.programmed_bw == awdl_peer_bw(caps);
+  return !peer.phy_dirty && peer.caps == caps && peer.programmed_bw == awdl_peer_bw(caps);
 }
 
 bool MtkDevice::peer_rate_ready(const PeerEntry &peer) const {
@@ -2343,7 +2343,12 @@ int MtkDevice::find_peer_wcid(const uint8_t mac[6]) {
 }
 
 void MtkDevice::note_peer_caps(const uint8_t *frame, size_t len) {
-  if (!_peer_caps.note(frame, len, now_ms())) return;
+  if (!_peer_caps.note(frame, len, now_ms(), [&](const uint8_t *mac) {
+        return std::any_of(_peers.begin() + 1, _peers.begin() + kApWcid,
+            [&](const PeerEntry &peer) {
+              return peer.in_use && !std::memcmp(peer.mac.data(), mac, 6);
+            });
+      })) return;
   const auto caps = awdl_peer_caps(frame + 10);
   log("AWDL peer PHY " + mac_str(frame + 10) + ": HT=" + std::to_string(caps.ht) +
       " VHT=" + std::to_string(caps.vht) + " HE=" + std::to_string(caps.he) +
@@ -2656,23 +2661,102 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
   return true;
 }
 
+std::array<uint8_t, 68> MtkDevice::build_peer_rate_update(
+    uint8_t wcid, const AwdlPeerCaps &caps, uint8_t ht_ampdu) {
+  // Update only HT/VHT capabilities. WTBL_SET preserves admission counters
+  // and BA windows, and omitting BASIC avoids EXTRA_INFO_NEW on a live peer.
+  std::array<uint8_t, 68> msg{};
+  msg[1] = wcid;
+  put_le<uint16_t>(msg.data(), 2, 3);
+  msg[4] = 1;
+  uint8_t *ht = msg.data() + 8;
+  put_le<uint16_t>(ht, 0, STA_REC_HT);
+  put_le<uint16_t>(ht, 2, 8);
+  put_le<uint16_t>(ht, 4, caps.ht ? caps.ht_cap : 0);
+  uint8_t *vht = ht + 8;
+  put_le<uint16_t>(vht, 0, STA_REC_VHT);
+  put_le<uint16_t>(vht, 2, 16);
+  put_le<uint32_t>(vht, 4, caps.vht ? caps.vht_cap & ~3u : 0);
+  put_le<uint16_t>(vht, 8, caps.vht_rx_mcs);
+  put_le<uint16_t>(vht, 10, caps.vht_tx_mcs);
+  uint8_t *wtbl = vht + 16;
+  put_le<uint16_t>(wtbl, 0, STA_REC_WTBL);
+  put_le<uint16_t>(wtbl, 2, 36);
+  wtbl[4] = wcid;
+  wtbl[5] = WTBL_SET;
+  put_le<uint16_t>(wtbl, 6, 2);
+  uint8_t *wht = wtbl + 12;
+  put_le<uint16_t>(wht, 0, WTBL_HT);
+  put_le<uint16_t>(wht, 2, 12);
+  wht[4] = caps.ht;
+  wht[5] = caps.ht && caps.ldpc(false);
+  wht[6] = std::max<uint8_t>(ht_ampdu & 3u, caps.vht ? (caps.vht_cap >> 23) & 7u : 0u);
+  wht[7] = ht_ampdu >> 2;
+  uint8_t *wvht = wht + 12;
+  put_le<uint16_t>(wvht, 0, WTBL_VHT);
+  put_le<uint16_t>(wvht, 2, 12);
+  wvht[4] = caps.vht && caps.ldpc(true);
+  wvht[6] = caps.vht;
+  return msg;
+}
+
+bool MtkDevice::update_peer_phy(uint8_t wcid) {
+  if (wcid == 0 || wcid >= kApWcid || !_peers[wcid].in_use) return false;
+  auto &peer = _peers[wcid];
+  const auto caps = awdl_peer_caps(peer.mac.data());
+  const uint8_t bandwidth = awdl_peer_bw(caps);
+  const uint8_t ampdu = caps.ht_ampdu(uses_64k_ht_ampdu());
+  const auto rates = build_peer_rate_update(wcid, caps, ampdu);
+  const auto phy = build_peer_phy_update(wcid, caps, bandwidth, ampdu);
+  peer.phy_dirty = true;
+  uint32_t status = 0;
+  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, rates.data(), rates.size(), true,
+                    sta_cmd_timeout_ms, &status) || status != 0 ||
+      !mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, phy.data(), phy.size(), true,
+                    sta_cmd_timeout_ms, &status) || status != 0) {
+    peer.phy_retry_ms = now_ms() + 1000;
+    return false;
+  }
+  peer.caps = caps;
+  peer.programmed_bw = bandwidth;
+  peer.phy_dirty = false;
+  peer.long_amsdu = false;
+  peer.long_amsdu_ask_ms = 0;
+  return true;
+}
+
+void MtkDevice::flush_peer_phy_updates() {
+  // In-flight A-MSDUs still depend on the old MPDU limits in WTBL.
+  if (!_dma_running || _tx_ba_in_flight != 0) return;
+  const uint64_t now = now_ms();
+  for (uint8_t wcid = 1; wcid < kApWcid; ++wcid) {
+    auto &peer = _peers[wcid];
+    if (!peer.in_use || peer_phy_matches(peer) || now < peer.phy_retry_ms) continue;
+    // MCU commands can drain more RX frames. Apply one update only after the
+    // outer RX loops have finished, with a bounded retry after partial failure.
+    (void)update_peer_phy(wcid);
+    break;
+  }
+}
+
 int MtkDevice::get_or_add_peer_wcid(const uint8_t mac[6]) {
   const int existing = find_peer_wcid(mac);
+  const auto active = [](const auto &tids) { return std::find(tids.begin(), tids.end(), true) != tids.end(); };
   uint8_t chosen = 0;
   if (existing > 0) {
     // A later MIF may refine the PHY. A fresh registration resets WTBL,
     // so keep live BA sessions intact and use bounded fixed rates meanwhile.
     const auto &peer = _peers[existing];
-    const auto active = [](const auto &tids) { return std::find(tids.begin(), tids.end(), true) != tids.end(); };
     if (peer_phy_matches(peer) || active(peer.rx_ba_active) || active(peer.tx_ba_active))
       return existing;
     chosen = static_cast<uint8_t>(existing);
   } else {
-    const auto slot = std::min_element(_peers.begin() + 1, _peers.begin() + kApWcid,
-        [](const PeerEntry &a, const PeerEntry &b) {
-          return a.in_use != b.in_use ? !a.in_use : a.last_used_ms < b.last_used_ms;
-        });
-    chosen = static_cast<uint8_t>(slot - _peers.begin());
+    for (uint8_t wcid = 1; wcid < kApWcid; ++wcid) {
+      const auto &candidate = _peers[wcid];
+      if (!candidate.in_use) { chosen = wcid; break; }
+      if (active(candidate.rx_ba_active) || active(candidate.tx_ba_active)) continue;
+      if (!chosen || candidate.last_used_ms < _peers[chosen].last_used_ms) chosen = wcid;
+    }
   }
   if (chosen == 0 || chosen >= kApWcid) return -1;
 
@@ -3843,6 +3927,7 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
   drain_rx(_rx_data);
   /* Execute deferred RX-snooped BA MCU updates after all drain_rx() loops finish so
    * mcu_wait_response() never re-entrantly mutates RX ring state underneath drain_rx(). */
+  flush_peer_phy_updates();
   flush_pending_ba_ops();
   const uint64_t now = now_ms();
   reap_tx_tokens(now);
