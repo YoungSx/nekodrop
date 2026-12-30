@@ -66,6 +66,49 @@ public sealed partial class Supervisor
             Check(!cfg.ApplyCardModeDefault(other) && !cfg.RecordModeChoice(other, NetMode.Concurrent)
                 && cfg.ConcurrentOptInCards.Count == 0, "incomplete and near-miss IDs are unaffected");
         }
+        var originalManual = Card.Manual;
+        try
+        {
+            const string otherId = @"PCI\VEN_14C3&DEV_7922\OTHER";
+            var cfg = new ServiceConfig { PausedAfterQuit = true };
+            var saved = new List<string>();
+            var s = new Supervisor(cfg, new KnownNetworks(), c => saved.Add(JsonSerializer.Serialize(c)), _ => { });
+            s.SetCard(CardFor(otherId));
+            Check(s.SetManualCard(id, "mt7922", () => CardFor(id)) == "", "manual card selection succeeds while paused");
+            Check(s._activeInstanceId == id && cfg.Mode == NetMode.OnDemand && s.EffectiveMode() == NetMode.OnDemand,
+                "manual selection updates the target identity and applies its default before launch");
+            var migrated = JsonSerializer.Deserialize<ServiceConfig>(saved[^1])!;
+            Check(migrated.ManualCard == id && migrated.Mode == NetMode.OnDemand && migrated.ConcurrentOptInCards.Count == 0,
+                "manual selection persists the migrated mode with the chosen card");
+            Check(saved.Count == 1, "manual selection and its mode migration are saved together");
+            var legacyRestart = new Supervisor(migrated, new KnownNetworks(), _ => { }, _ => { });
+            legacyRestart.SetCard(CardFor(id));
+            Check(legacyRestart.EffectiveMode() == NetMode.OnDemand,
+                "the unapproved manual selection remains on demand after restart");
+            s.SetMode(NetMode.Concurrent);
+            Check(cfg.ConcurrentAllowed(id) && cfg.ConcurrentOptInCards.SetEquals([CardCatalog.ConcurrentOptInKey(id)!]),
+                "a mode selection after a paused card change records only the target board");
+            var enabled = JsonSerializer.Deserialize<ServiceConfig>(saved[^1])!;
+            var restarted = new Supervisor(enabled, new KnownNetworks(), _ => { }, _ => { });
+            restarted.SetCard(CardFor(id));
+            Check(enabled.ManualCard == id && restarted.EffectiveMode() == NetMode.Concurrent
+                && ShouldResumeAfterQuit(restarted.EffectiveMode(), wake: false),
+                "the persisted manual selection and opt-in allow Concurrent after restart and unpause");
+            s.SetManualCard(otherId, "mt7922", () => CardFor(otherId));
+            s.SetMode(NetMode.OnDemand);
+            Check(s._activeInstanceId == otherId && cfg.ConcurrentAllowed(id),
+                "a mode selection on another card preserves the previous board's opt-in");
+            s.SetManualCard(id, "mt7922", () => CardFor(id));
+            s.SetMode(NetMode.Concurrent);
+            s.SetManualCard(id, "mt7922", () => null);
+            s.SetMode(NetMode.Off);
+            Check(s._activeInstanceId == "" && s._cardLabel == "" && cfg.ConcurrentAllowed(id),
+                "a missing manual card clears stale identity and cannot revoke the previous board's opt-in");
+            s.SetManualCard(id, "mt7922", () => CardFor(id));
+            s.SetMode(NetMode.OnDemand);
+            Check(!cfg.ConcurrentAllowed(id), "disabling the selected target still revokes its own opt-in");
+        }
+        finally { Card.Manual = originalManual; }
         return failures;
     }
 }

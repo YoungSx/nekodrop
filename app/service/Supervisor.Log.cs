@@ -49,9 +49,7 @@ public sealed partial class Supervisor
             else
             {
                 var p = card.Profile;
-                _profile = p;
-                _caps = p.Capabilities;
-                _cardLabel = $"{p.VendorName} {p.FamilyName}";
+                SetCard(card);
                 // Same line as before the catalog for Intel cards ("Intel INF on record").
                 Say($"card: {card.InstanceId}; driver service {card.Service}, INF {Path.GetFileName(card.InfPath)} ({card.Provider}), problem {card.Problem}" +
                     $"; {p.VendorName} INF on record {Path.GetFileName(_cfg.VendorInf)}");

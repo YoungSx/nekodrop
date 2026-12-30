@@ -43,6 +43,7 @@ struct Sim {
     on_radio: Option<Box<dyn FnOnce() + Send>>,
     fail_radio: bool,
     instance_id: Option<String>,
+    no_card: bool,
     native_inf: Option<String>,
     manual_instances: HashMap<String, String>,
     no_auto_saved: bool,
@@ -143,6 +144,9 @@ impl HardwareBackend for MockHardwareBackend {
         let on_find = self.state().on_find.take();
         if let Some(on_find) = on_find {
             on_find();
+        }
+        if self.state().no_card {
+            return None;
         }
         let (proxy, failed, instance_id, native_inf, provider) = {
             let m = self.state();
@@ -524,6 +528,84 @@ fn mt7921_rollout_requires_an_explicit_concurrent_selection() {
         assert_eq!(restarted.snapshot()["effectiveMode"], "concurrent");
         assert!(h.state().radio);
     }
+}
+
+#[cfg_attr(test, test)]
+fn mt7921_rollout_manual_selection_uses_the_current_card() {
+    let id = r"PCI\VEN_14C3&DEV_7961&SUBSYS_46801A3B&REV_00\TEST";
+    let other = r"PCI\VEN_14C3&DEV_7922\OTHER";
+    // Both cards use the same MT792x traits; manual selection changes the resolved identity.
+    let h = Arc::new(MockHardwareBackend::with_profile(crate::card_catalog::match_active(id).unwrap()));
+    {
+        let mut m = h.state();
+        m.instance_id = Some(other.into());
+        m.manual_instances.insert(id.into(), id.into());
+        m.manual_instances.insert(other.into(), other.into());
+        m.current = Some(WlanNetwork { ssid: "Home".into(), channel: 161,
+            passphrase: Some("password".into()), ..Default::default() });
+    }
+    let s = Supervisor::with_backend(ServiceConfig { paused_after_quit: true,
+        ..Default::default() }, &RadioPluginHost::default(), h.clone());
+    let t = Instant::now();
+    s.boot();
+    s.tick(t);
+    assert_eq!(s.lock().active_instance_id, other);
+    h.state().ops.clear();
+    let reply = s.dispatch(1, &json!({"do":"card-manual","hw":id,"model":"mt7922"}), t + sec(1));
+    assert_eq!(reply[0], json!({"event":"card-manual","error":""}));
+    assert_eq!(s.lock().active_instance_id, id);
+    assert_eq!(s.snapshot()["mode"], "ondemand");
+    assert_eq!(s.snapshot()["effectiveMode"], "ondemand");
+    let migrated = h.state().saved_config.clone().unwrap();
+    assert_eq!(migrated.manual_card, id);
+    assert_eq!(migrated.mode, NetMode::OnDemand);
+    assert!(migrated.concurrent_opt_in_cards.is_empty());
+    assert_eq!(h.state().ops.iter().filter(|op| op.as_str() == "save").count(), 1);
+    let legacy_restart = Supervisor::with_backend(migrated, &RadioPluginHost::default(), h.clone());
+    legacy_restart.boot();
+    legacy_restart.tick(t + sec(2));
+    assert_eq!(legacy_restart.snapshot()["effectiveMode"], "ondemand");
+    s.dispatch(1, &json!({"do":"mode","mode":"concurrent"}), t + sec(3));
+    let enabled = h.state().saved_config.clone().unwrap();
+    assert!(enabled.concurrent_allowed(id));
+    assert_eq!(enabled.concurrent_opt_in_cards.len(), 1);
+    assert!(enabled.concurrent_opt_in_cards.contains(crate::card_catalog::concurrent_opt_in_key(id).unwrap()));
+    {
+        let m = h.state();
+        assert!(!m.radio && !m.proxy);
+        assert!(!m.ops.iter().any(|op| matches!(op.as_str(), "proxy" | "radio" | "restart")));
+    }
+    // Re-resolve the persisted manual card at boot, then reopen the paused client.
+    h.state().instance_id = Some(other.into());
+    let restarted = Supervisor::with_backend(enabled, &RadioPluginHost::default(), h.clone());
+    restarted.boot();
+    restarted.tick(t + sec(4));
+    assert_eq!(restarted.lock().active_instance_id, id);
+    assert!(!h.state().radio);
+    restarted.dispatch(1, &json!({"do":"client-open"}), t + sec(5));
+    restarted.tick(t + sec(6));
+    h.line("ready on channel 149");
+    h.line("event: wifi connected");
+    restarted.tick(t + sec(7));
+    assert_eq!(restarted.snapshot()["effectiveMode"], "concurrent");
+    assert!(h.state().radio);
+    restarted.dispatch(1, &json!({"do":"client-quit"}), t + sec(8));
+    restarted.tick(t + sec(9));
+    s.dispatch(1, &json!({"do":"card-manual","hw":other,"model":"mt7922"}), t + sec(10));
+    s.dispatch(1, &json!({"do":"mode","mode":"ondemand"}), t + sec(11));
+    assert_eq!(s.lock().active_instance_id, other);
+    assert!(s.lock().config.concurrent_allowed(id));
+    s.dispatch(1, &json!({"do":"card-manual","hw":id,"model":"mt7922"}), t + sec(12));
+    h.state().no_card = true;
+    s.dispatch(1, &json!({"do":"card-manual","hw":id,"model":"mt7922"}), t + sec(13));
+    s.dispatch(1, &json!({"do":"mode","mode":"off"}), t + sec(14));
+    assert!(s.lock().active_instance_id.is_empty());
+    assert_eq!(s.snapshot()["card"], "");
+    assert!(s.lock().config.concurrent_allowed(id));
+    h.state().no_card = false;
+    s.dispatch(1, &json!({"do":"card-manual","hw":id,"model":"mt7922"}), t + sec(15));
+    s.dispatch(1, &json!({"do":"mode","mode":"ondemand"}), t + sec(16));
+    assert!(!s.lock().config.concurrent_allowed(id));
 }
 
 #[cfg_attr(test, test)]
@@ -3772,6 +3854,7 @@ pub fn selftest() {
     a_radio_created_after_sleep_cancellation_still_requires_cleanup();
     mediatek_default_5ghz_and_auto_wifi_failure_stop();
     mt7921_rollout_requires_an_explicit_concurrent_selection();
+    mt7921_rollout_manual_selection_uses_the_current_card();
     mt7921_rollout_does_not_change_other_boards();
     mt7925_skips_auto_scans_without_auto_connect_networks();
     mt7925_background_scan_uses_scan_bg_and_backs_off_after_airdrop_yield();

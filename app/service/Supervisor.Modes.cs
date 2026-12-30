@@ -349,6 +349,9 @@ public sealed partial class Supervisor
     /// card the catalog does not recognize by its ID. Returns "" or why not.
     /// </summary>
     public string SetManualCard(string hardwareId, string model)
+        => SetManualCard(hardwareId, model, () => Card.Find());
+
+    internal string SetManualCard(string hardwareId, string model, Func<Card.Info?> findCard)
     {
         hardwareId = hardwareId.Trim();
         if (hardwareId == "") model = "";
@@ -358,12 +361,12 @@ public sealed partial class Supervisor
             _cfg.ManualCard = hardwareId;
             _cfg.ManualModel = model;
             _vendorDriverReturned = false;
-            _cfg.Save();
             Card.Manual = (hardwareId, model);
+            // Persist the manual choice and any rollout migration together, even
+            // while paused: the next mode command must refer to this card.
+            if (!SetCard(findCard())) SaveConfig();
         }
         Say(hardwareId == "" ? "card: automatic detection" : $"card: {hardwareId} chosen in settings as {model}");
-        if (Card.Find() is { } c) { _profile = c.Profile; _caps = c.Profile.Capabilities; _cardLabel = $"{c.Profile.VendorName} {c.Profile.FamilyName}"; }
-        else _cardLabel = "";
         if (_wanted) _ = Task.Run(() => Relaunch(_channel == 0 ? _cfg.StartChannel : _channel));
         Publish();
         return "";
