@@ -2383,6 +2383,70 @@ TxParams MtkDevice::peer_tx_params(const uint8_t mac[6], const TxParams &request
   return p;
 }
 
+std::array<uint8_t, 104> MtkDevice::build_peer_phy_update(
+    uint8_t wcid, const AwdlPeerCaps &caps, uint8_t bandwidth, uint8_t ht_ampdu) {
+  // Connac2 uses 2 for the 16 us HE packet extension in both record versions.
+  const uint8_t packet_extension = caps.he ? 2u : 0u;
+  constexpr size_t kPhyBytes = 12, kHeBytes = 28, kHeV2Bytes = 28, kRaBytes = 16, kStateBytes = 12;
+  std::array<uint8_t, 104> ext{};
+  ext[0] = 0; /* bss_idx */
+  ext[1] = wcid;
+  ext[2] = 5; /* tlv_num */
+  ext[4] = 1; /* is_tlv_append */
+  ext[5] = 0; /* muar_idx */
+
+  auto put16 = [](uint8_t *p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>(v >> 8);
+  };
+  auto put32 = [](uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+  };
+
+  uint8_t *phy = ext.data() + 8;
+  put16(phy, 0x15); /* STA_REC_PHY */
+  put16(phy + 2, kPhyBytes);
+  put16(phy + 4, 0x0540);
+  phy[6] = (1u << 3) | (caps.ht ? 1u << 4 : 0u) | (caps.vht ? 1u << 5 : 0u) |
+           (caps.he ? 1u << 6 : 0u);
+  phy[7] = ht_ampdu;
+
+  uint8_t *he = phy + kPhyBytes;
+  put16(he, 0x0e); /* STA_REC_HE */
+  put16(he + 2, kHeBytes);
+  put32(he + 4, caps.he ? (1u << 6) | (1u << 4) : 0u);
+  he[10] = caps.he ? 2u : 0u;
+  he[18] = packet_extension;
+  put16(he + 20, caps.he ? 0xfffcu : 0xffffu); /* HE baseline: 1SS MCS 0-7 */
+
+  uint8_t *he_v2 = he + kHeBytes;
+  put16(he_v2, 0x19); /* STA_REC_HE_V2 */
+  put16(he_v2 + 2, kHeV2Bytes);
+  he_v2[8] = caps.he ? 0x40u : 0u;
+  he_v2[10] = caps.he ? 0x04u : 0u;
+  he_v2[11] = caps.he ? 0x20u : 0u;
+  he_v2[21] = packet_extension;
+  put16(he_v2 + 22, caps.he ? 0xfffcu : 0xffffu);
+
+  uint8_t *ra = he_v2 + kHeV2Bytes;
+  put16(ra, 0x01); /* STA_REC_RA */
+  put16(ra + 2, kRaBytes);
+  put16(ra + 4, 0x3fc0); /* 5 GHz OFDM legacy rates */
+  ra[6] = caps.ht_mcs[0];
+  ra[7] = caps.ht_mcs[1];
+
+  uint8_t *st = ra + kRaBytes;
+  put16(st, 0x07); /* STA_REC_STATE */
+  put16(st + 2, kStateBytes);
+  st[8] = 2; /* Associated */
+  st[9] = bandwidth | ((caps.nss() - 1u) << 4);
+
+  return ext;
+}
+
 bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
   const AwdlPeerCaps caps = current_peer_caps(mac);
   if (wcid == 0 || wcid >= kApWcid) return false;
@@ -2567,64 +2631,8 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
   /* Disabled HE records also clear capabilities left behind by a reused WCID.
    * Firmware rate control receives only modes the current peer announces. */
   {
-    constexpr size_t kPhyBytes = 12, kHeBytes = 28, kHeV2Bytes = 28, kRaBytes = 16, kStateBytes = 12;
-    uint8_t ext[8 + kPhyBytes + kHeBytes + kHeV2Bytes + kRaBytes + kStateBytes]{};
-    ext[0] = 0; /* bss_idx */
-    ext[1] = wcid;
-    ext[2] = 5; /* tlv_num */
-    ext[4] = 1; /* is_tlv_append */
-    ext[5] = 0; /* muar_idx */
-
-    auto put16 = [](uint8_t *p, uint16_t v) {
-      p[0] = static_cast<uint8_t>(v & 0xffu);
-      p[1] = static_cast<uint8_t>(v >> 8);
-    };
-    auto put32 = [](uint8_t *p, uint32_t v) {
-      p[0] = static_cast<uint8_t>(v & 0xffu);
-      p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
-      p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
-      p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
-    };
-
-    uint8_t *phy = ext + 8;
-    put16(phy, 0x15); /* STA_REC_PHY */
-    put16(phy + 2, kPhyBytes);
-    put16(phy + 4, 0x0540);
-    phy[6] = (1u << 3) | (caps.ht ? 1u << 4 : 0u) | (caps.vht ? 1u << 5 : 0u) |
-             (caps.he ? 1u << 6 : 0u);
-    phy[7] = ht_ampdu;
-
-    uint8_t *he = phy + kPhyBytes;
-    put16(he, 0x0e); /* STA_REC_HE */
-    put16(he + 2, kHeBytes);
-    put32(he + 4, caps.he ? (1u << 6) | (1u << 4) : 0u);
-    he[10] = caps.he ? 2u : 0u;
-    he[18] = caps.he ? 2u : 0u;
-    put16(he + 20, caps.he ? 0xfffcu : 0xffffu); /* HE baseline: 1SS MCS 0-7 */
-
-    uint8_t *he_v2 = he + kHeBytes;
-    put16(he_v2, 0x19); /* STA_REC_HE_V2 */
-    put16(he_v2 + 2, kHeV2Bytes);
-    he_v2[8] = caps.he ? 0x40u : 0u;
-    he_v2[10] = caps.he ? 0x04u : 0u;
-    he_v2[11] = caps.he ? 0x20u : 0u;
-    he_v2[21] = caps.he ? 1u : 0u;
-    put16(he_v2 + 22, caps.he ? 0xfffcu : 0xffffu);
-
-    uint8_t *ra = he_v2 + kHeV2Bytes;
-    put16(ra, 0x01); /* STA_REC_RA */
-    put16(ra + 2, kRaBytes);
-    put16(ra + 4, 0x3fc0); /* 5 GHz OFDM legacy rates */
-    ra[6] = caps.ht_mcs[0];
-    ra[7] = caps.ht_mcs[1];
-
-    uint8_t *st = ra + kRaBytes;
-    put16(st, 0x07); /* STA_REC_STATE */
-    put16(st + 2, kStateBytes);
-    st[8] = 2; /* Associated */
-    st[9] = caps.bw(_width_mhz, _channel) | ((caps.nss() - 1u) << 4);
-
-    if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, ext, sizeof(ext), true,
+    const auto ext = build_peer_phy_update(wcid, caps, caps.bw(_width_mhz, _channel), ht_ampdu);
+    if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, ext.data(), ext.size(), true,
                       sta_cmd_timeout_ms, &status) || status != 0) {
       log("WARNING: peer HE/RA STA_REC_UPDATE failed for wcid=" + std::to_string(wcid));
       return false;

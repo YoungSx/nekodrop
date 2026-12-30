@@ -7,6 +7,22 @@
 
 namespace mtk {
 struct MtkPeerCapsTest {
+  static void check_phy_update(AwdlPeerCaps modern, const AwdlPeerCaps &legacy) {
+    modern.he = true;
+    const auto update = MtkDevice::build_peer_phy_update(3, modern, 2, modern.ht_ampdu(true));
+    const size_t he = 8 + 12, he_v2 = he + 28, state = he_v2 + 28 + 16;
+    assert(update[1] == 3 && update[2] == 5);
+    // Connac2 HE and HE_V2 both require the 16 us packet extension. This
+    // checks the same encoded records submitted to firmware in production.
+    assert(update[he + 18] == 2 && update[he_v2 + 21] == 2);
+    assert(caps_le16(update.data() + he + 20) == caps_le16(update.data() + he_v2 + 22));
+    assert(update[state + 9] == 0x12);
+    const auto old = MtkDevice::build_peer_phy_update(1, legacy, 1, legacy.ht_ampdu(true));
+    assert(old[he + 18] == 0 && old[he_v2 + 21] == 0);
+    assert(caps_le16(old.data() + he + 20) == 0xffff);
+    assert(caps_le16(old.data() + he_v2 + 22) == 0xffff);
+    assert(old[state + 9] == 1);
+  }
   static void check_reuse(MtkDevice &device, const uint8_t mac[6], const uint8_t replacement[6]) {
     for (uint8_t i = 1; i < MtkDevice::kApWcid; ++i) {
       device._peers[i].in_use = true;
@@ -168,6 +184,9 @@ int main() {
   assert(cache.get(phone).ht && !cache.get(modern).vht && cache.get(unknown).vht);
   cache.clear();
   assert(!cache.get(phone).ht && !cache.get(unknown).vht);
+  mtk::AwdlPeerCapsUpdate modern_update;
+  assert(mtk::parse_awdl_peer_caps(current.data(), current.size(), modern_update));
+  mtk::MtkPeerCapsTest::check_phy_update(modern_update.caps, caps);
   mtk::MtkPeerCapsTest::check_reuse(device, modern, phone);
   std::puts("mtk_peer_caps_test: captured legacy/modern peers, malformed TLVs and per-peer rates passed");
 }

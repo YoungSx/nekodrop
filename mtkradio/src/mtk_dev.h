@@ -250,6 +250,8 @@ private:
   int find_peer_wcid(const uint8_t mac[6]);
   int get_or_add_peer_wcid(const uint8_t mac[6]);
   bool mcu_set_peer_max_mpdu(uint8_t wcid, uint16_t max_mpdu);
+  static std::array<uint8_t, 104> build_peer_phy_update(
+      uint8_t wcid, const AwdlPeerCaps &caps, uint8_t bandwidth, uint8_t ht_ampdu);
   bool mcu_register_peer(uint8_t wcid, const uint8_t mac[6]);
   bool mcu_set_rx_ba(uint8_t wcid, const uint8_t mac[6], uint8_t tid, uint16_t ssn,
                      uint16_t winsize, bool amsdu, bool enable);
