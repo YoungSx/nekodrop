@@ -24,6 +24,14 @@ struct ProbeRegisters {
   unsigned set_own_requests = 0;
   unsigned wfsys_writes = 0;
   bool read_dma_before_own = false;
+  uint32_t unreadable_remap = 0;
+  bool mismatch_remap_readback = false;
+  unsigned remap_writes = 0;
+  unsigned reset_reads = 0;
+  unsigned unreadable_reset_at_read = 0;
+  uint32_t unreadable_reset = UINT32_MAX;
+  uint32_t reset = 0x11;
+  unsigned all_writes = 0;
 } probe_regs;
 constexpr uint32_t kLpctlOffset = 0xe0010;
 }
@@ -47,7 +55,11 @@ uint32_t RegProxy::read32(uint32_t offset) {
     _error_code = 31;
     return 0xffffffffu;
   }
-  if (offset == MT_HIF_REMAP_L1) return probe_regs.remap;
+  if (offset == MT_HIF_REMAP_L1) {
+    if (probe_regs.unreadable_remap) return probe_regs.unreadable_remap;
+    if (probe_regs.mismatch_remap_readback && probe_regs.remap_writes) return 0;
+    return probe_regs.remap;
+  }
   if (offset == kLpctlOffset) return probe_regs.owned ? 0 : PCIE_LPCR_HOST_OWN_SYNC;
   if (offset == MT_WFDMA0_GLO_CFG) {
     ++probe_regs.dma_reads;
@@ -62,22 +74,30 @@ uint32_t RegProxy::read32(uint32_t offset) {
   if (offset >= MT_HIF_REMAP_BASE_L1 && offset < MT_HIF_REMAP_BASE_L1 + 0x10000) {
     const uint32_t address = ((probe_regs.remap & MT_HIF_REMAP_L1_MASK) << 16) |
                              (offset - MT_HIF_REMAP_BASE_L1);
-    if (address == MT_WFSYS_SW_RST_B) return 0x11;
+    if (address == MT_WFSYS_SW_RST_B) {
+      if (++probe_regs.reset_reads == probe_regs.unreadable_reset_at_read) return probe_regs.unreadable_reset;
+      return probe_regs.reset;
+    }
     if (address == MT_HW_CHIPID) return 0x7961;
     if (address == MT_HW_REV) return 1;
   }
   return 0;
 }
 bool RegProxy::write32(uint32_t offset, uint32_t value) {
+  ++probe_regs.all_writes;
   if (offset >= mtk::MT_HIF_REMAP_BASE_L1 && offset < mtk::MT_HIF_REMAP_BASE_L1 + 0x10000) {
     const uint32_t address = ((probe_regs.remap & mtk::MT_HIF_REMAP_L1_MASK) << 16) |
                              (offset - mtk::MT_HIF_REMAP_BASE_L1);
     if (address == mtk::MT_WFSYS_SW_RST_B) {
       ++probe_regs.wfsys_writes;
+      probe_regs.reset = value;
       if (probe_regs.drop_bus_on_reset) probe_regs.off_bus = true;
     }
   }
-  if (offset == mtk::MT_HIF_REMAP_L1) probe_regs.remap = value;
+  if (offset == mtk::MT_HIF_REMAP_L1) {
+    ++probe_regs.remap_writes;
+    probe_regs.remap = value;
+  }
   if (offset == mtk::MT_WFDMA0_GLO_CFG) probe_regs.dma = value;
   if (offset == kLpctlOffset && value == mtk::PCIE_LPCR_HOST_SET_OWN) ++probe_regs.set_own_requests;
   if (offset == kLpctlOffset && value == mtk::PCIE_LPCR_HOST_CLR_OWN) {
@@ -98,6 +118,10 @@ bool RegProxy::set_close_ops(const std::vector<RegOp> &ops) {
 
 namespace mtk {
 struct MtkRecoveryTest {
+  static bool reset(MtkDevice &dev, std::string &error) {
+    assert(dev._proxy.open(error));
+    return dev.wfsys_reset(error);
+  }
   static void prepare_shutdown(MtkDevice &dev) {
     std::string error;
     assert(dev._proxy.open(error));
@@ -125,6 +149,41 @@ struct Registers {
 
 int main() {
   using namespace mtk;
+  for (uint32_t value : {UINT32_MAX, 0xdeadfeedu}) {
+    probe_regs = {};
+    probe_regs.unreadable_remap = value;
+    MtkDevice dev([](const std::string &) {});
+    std::string error;
+    assert(!dev.probe(error));
+    assert(error.find("register mapping is unreadable") != std::string::npos);
+    assert(probe_regs.all_writes == 0);
+  }
+  probe_regs = {};
+  probe_regs.mismatch_remap_readback = true;
+  {
+    MtkDevice dev([](const std::string &) {});
+    std::string error;
+    assert(!dev.probe(error));
+    assert(error.find("register mapping is unreadable") != std::string::npos);
+    assert(probe_regs.remap_writes == 1 && probe_regs.all_writes == 1);
+  }
+  for (uint32_t value : {UINT32_MAX, 0xdeadfeedu}) {
+    for (unsigned read : {1u, 2u}) {
+      probe_regs = {};
+      probe_regs.unreadable_reset_at_read = read;
+      probe_regs.unreadable_reset = value;
+      MtkDevice dev([](const std::string &) {});
+      std::string error;
+      assert(!MtkRecoveryTest::reset(dev, error));
+      assert(error.find("invalid WFSYS reset register") != std::string::npos);
+      assert(probe_regs.wfsys_writes == read - 1);
+      const unsigned writes = probe_regs.all_writes;
+      dev.wr(MT_PCIE_MAC_PM, 0);
+      dev.set(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
+      dev.l1_wr(MT_WFSYS_SW_RST_B, 0);
+      assert(probe_regs.all_writes == writes); // No later writes after the critical failure.
+    }
+  }
   for (const uint32_t dma : {MT_WFDMA0_GLO_CFG_TX_DMA_EN, MT_WFDMA0_GLO_CFG_RX_DMA_EN,
                             MT_WFDMA0_GLO_CFG_TX_DMA_BUSY, MT_WFDMA0_GLO_CFG_RX_DMA_BUSY}) {
     Registers regs{dma};

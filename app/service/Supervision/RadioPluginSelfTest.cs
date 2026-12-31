@@ -182,6 +182,9 @@ internal static class RadioPluginSelfTest
             var r5 = RadioControlParser.ParseLine("""{"event":"fault","kind":"off_bus","detail":"pcie read 0xffffffff"}""");
             Check(r5.SingleOrDefault() is RadioFaultEvent { Kind: "off_bus", Detail: "pcie read 0xffffffff" },
                   "JSON fault event");
+            foreach (var fault in new[] { "register mapping is unreadable (L1=0xffffffff)", "invalid WFSYS reset register 0xdeadfeed" })
+                Check(RadioControlParser.ParseLine("bring-up failed: " + fault).SingleOrDefault() is RadioFaultEvent { Kind: "register_io" },
+                      "unreadable MTK reset requires recovery");
 
             var r6 = RadioControlParser.ParseLine("10:00:05.100 radio: client connected (shm=1)");
             Check(r6.SingleOrDefault() is RadioClientEvent { Attached: true, Shm: true },

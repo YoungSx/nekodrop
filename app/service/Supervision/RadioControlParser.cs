@@ -188,6 +188,12 @@ internal static class RadioControlParser
 
     static void ParseLegacyLine(string text, List<RadioControlEvent> events)
     {
+        if (text.Contains("register mapping is unreadable", StringComparison.Ordinal) ||
+            text.Contains("invalid WFSYS reset register", StringComparison.Ordinal))
+        {
+            events.Add(new RadioFaultEvent("register_io", text));
+            return;
+        }
         if (Supervisor.OffBus(text))
             events.Add(new RadioFaultEvent("off_bus", text));
 
