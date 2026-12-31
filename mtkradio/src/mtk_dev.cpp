@@ -413,7 +413,7 @@ bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned t
   const uint64_t deadline = now_ms() + timeout_ms;
   for (;;) {
     const uint32_t v = rr(addr);
-    if (_proxy.failed()) return false;
+    if (_proxy.failed() || !_register_error.empty()) return false;
     if (v != 0xdeadfeedu && v != 0xffffffffu && (v & mask) == want) return true;
     if (now_ms() >= deadline) return false;
     plat::sleep_ms(1);
@@ -480,8 +480,7 @@ bool MtkDevice::log_power_state(const char *stage) {
   log(std::string(stage) + ": PCIe_PM=" + hex32(pm) + " LPCTL=" + hex32(lpctl) +
       " WFSYS_RST=" + hex32(rst) + " DMA=" + hex32(dma) + " DMA_EXT=" + hex32(ext) +
       " proxy_error=" + std::to_string(_proxy.error_code()));
-  if (pm == 0xffffffffu && lpctl == 0xffffffffu && rst == 0xffffffffu &&
-      !_proxy.failed() && _register_error.empty()) {
+  if (pm == UINT32_MAX && !_proxy.failed() && off_bus()) {
     log(kOffBus);
     return false;
   }
@@ -604,7 +603,6 @@ bool MtkDevice::wfsys_reset(std::string &error) {
   /* 2 s, not 500 ms: an MT7921 taken back after an idle spell was still at RST=1 then (#338).
    * A card that is ready sooner is not held up. */
   if (!reset_wfsys(regs)) {
-    if (proxy_error(error)) return false;
     if (off_bus()) {
       error = kOffBus;
       return false;

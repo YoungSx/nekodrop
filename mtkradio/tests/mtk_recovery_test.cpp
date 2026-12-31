@@ -3,6 +3,7 @@
 #include "mtk_recovery.h"
 #include "mtk_dev.h"
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <initializer_list>
 
@@ -118,6 +119,7 @@ bool RegProxy::set_close_ops(const std::vector<RegOp> &ops) {
 
 namespace mtk {
 struct MtkRecoveryTest {
+  static bool power_state(MtkDevice &dev) { return dev.log_power_state("test"); }
   static bool reset(MtkDevice &dev, std::string &error) {
     assert(dev._proxy.open(error));
     return dev.wfsys_reset(error);
@@ -152,11 +154,17 @@ int main() {
   for (uint32_t value : {UINT32_MAX, 0xdeadfeedu}) {
     probe_regs = {};
     probe_regs.unreadable_remap = value;
-    MtkDevice dev([](const std::string &) {});
+    bool off_bus_reported = false;
+    MtkDevice dev([&](const std::string &line) {
+      off_bus_reported |= line == "the card stopped answering on PCIe (every register reads 0xffffffff)";
+    });
     std::string error;
     assert(!dev.probe(error));
     assert(error.find("register mapping is unreadable") != std::string::npos);
     assert(probe_regs.all_writes == 0);
+    probe_regs.off_bus = true;
+    assert(!MtkRecoveryTest::power_state(dev));
+    assert(off_bus_reported && probe_regs.all_writes == 0);
   }
   probe_regs = {};
   probe_regs.mismatch_remap_readback = true;
@@ -182,6 +190,9 @@ int main() {
       dev.set(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
       dev.l1_wr(MT_WFSYS_SW_RST_B, 0);
       assert(probe_regs.all_writes == writes); // No later writes after the critical failure.
+      const auto start = std::chrono::steady_clock::now();
+      assert(!dev.poll_reg(MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 10000));
+      assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
     }
   }
   for (const uint32_t dma : {MT_WFDMA0_GLO_CFG_TX_DMA_EN, MT_WFDMA0_GLO_CFG_RX_DMA_EN,
