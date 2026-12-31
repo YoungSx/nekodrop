@@ -162,6 +162,8 @@ int main() {
     assert(!dev.probe(error));
     assert(error.find("register mapping is unreadable") != std::string::npos);
     assert(probe_regs.all_writes == 0);
+    assert(!MtkRecoveryTest::power_state(dev));
+    assert(!off_bus_reported && probe_regs.all_writes == 0 && probe_regs.clears == 0);
     probe_regs.off_bus = true;
     assert(!MtkRecoveryTest::power_state(dev));
     assert(off_bus_reported && probe_regs.all_writes == 0);

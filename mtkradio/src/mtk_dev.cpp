@@ -437,7 +437,7 @@ bool MtkDevice::off_bus() {
   // possible even when the guarded L1 selector has already stopped access.
   if (pm == UINT32_MAX && !_proxy.failed()) {
     const uint32_t mapping = _proxy.read32(MT_HIF_REMAP_L1);
-    const uint32_t command = _proxy.read32(0x11004);
+    const uint32_t command = _proxy.read32(MT_PCIE_MAC_CFG_COMMAND);
     if (mapping == UINT32_MAX && command == UINT32_MAX && !_proxy.failed()) return true;
   }
   const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
@@ -680,7 +680,7 @@ bool MtkDevice::probe(std::string &error, bool verify_cleanup) {
     if (bound & (1u << 7)) _chip_id = 0x7920;
   }
   _hw_rev = l1_rr(MT_HW_REV) & 0xffu;
-  const uint32_t pcie_cmd = _proxy.read32(0x11004);
+  const uint32_t pcie_cmd = _proxy.read32(MT_PCIE_MAC_CFG_COMMAND);
   const uint32_t pcie_pm = _proxy.read32(MT_PCIE_MAC_PM);
   log("MTK chip_id=" + hex32(_chip_id) + " hw_rev=" + hex32(_hw_rev) +
       " pcie_cfg_cmd=" + hex32(pcie_cmd) + " pcie_pm=" + hex32(pcie_pm));
@@ -1042,7 +1042,7 @@ bool MtkDevice::tx_ring_push(Ring &r, const void *data, size_t len, bool wait_do
             " int_sta=" + hex32(rr(MT_WFDMA0_HOST_INT_STA)) +
             " dmashdl=" + hex32(rr(MT_DMASHDL_SW_CONTROL)) +
             " hif_misc=" + hex32(rr(MT_WFDMA_EXT_CSR_HIF_MISC)) +
-            " pcie_sta=" + hex32(_proxy.read32(0x11004)) +
+            " pcie_sta=" + hex32(_proxy.read32(MT_PCIE_MAC_CFG_COMMAND)) +
             " pcie_devsta=" + hex32(_proxy.read32(0x11088)));
         return false;
       }
