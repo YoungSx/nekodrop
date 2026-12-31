@@ -4075,7 +4075,8 @@ bool MtkDevice::close(bool suspend) {
       const bool responsive = can_reset && log_power_state(
           attempted_reset ? "shutdown after WFSYS" : "shutdown without WFSYS");
       clean = dma_idle && (suspend || reset) && responsive;
-      if (reset || (suspend && clean) || (!responsive && !_proxy.failed())) {
+      const bool card_off_bus = !responsive && off_bus();
+      if (reset || (suspend && clean) || card_off_bus) {
         /* A completed reset, a verified DMA stop for suspend, or verified
          * off-bus samples make replay unnecessary. Keep emergency operations
          * armed when DMA or register I/O remains uncertain. */

@@ -355,5 +355,23 @@ int main() {
       ++shutdown_failures;
     }
   }
+  for (uint32_t unreadable : {UINT32_MAX, 0xdeadfeedu}) {
+    for (unsigned read : {4u, 5u}) {
+      probe_regs = {};
+      // The first three reads are the before-DMA, off-bus and after-DMA
+      // samples. Fail assertion/release while direct PCIe registers remain
+      // readable: this is uncertain I/O, not proof that the card left the bus.
+      probe_regs.unreadable_reset_at_read = read;
+      probe_regs.unreadable_reset = unreadable;
+      MtkDevice dev([](const std::string &) {});
+      MtkRecoveryTest::prepare_shutdown(dev);
+      assert(!dev.close());
+      assert(!probe_regs.off_bus && probe_regs.wfsys_writes == read - 4);
+      if (probe_regs.clears != 0) {
+        std::fputs("shutdown with unreadable reset cleared emergency operations\n", stderr);
+        ++shutdown_failures;
+      }
+    }
+  }
   assert(shutdown_failures == 0);
 }
